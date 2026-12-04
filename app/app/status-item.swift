@@ -170,35 +170,44 @@ final class StatusItem: NSObject, NSMenuDelegate {
 }
 
 /// The menu bar folder: `folder.fill`, opened by `openness` from 0 (closed) to 1.
-/// Open, the front panel leans right as a parallelogram on the same baseline, and the back panel shows behind it.
+/// Open, the front panel leans right on the shared baseline, and the back panel shows above and to its left.
+/// Open-state edges sit on the 2x pixel grid so they stay as sharp as the symbol.
 private enum FolderIcon {
 	private static let symbol = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Stash")!
-	// Measured on the 18×14 pt symbol, in points from the bottom.
-	private static let lineTop: CGFloat = 10.3, lineBottom: CGFloat = 9.3, bottom: CGFloat = 1
-	private static let minX: CGFloat = 1.9, maxX: CGFloat = 16, radius: CGFloat = 1.8
-	private static let lean: CGFloat = 2.8, drop: CGFloat = 2.4, inset: CGFloat = 1.6, narrow: CGFloat = 0.6, gap: CGFloat = 1
+	// The 18×14 pt symbol, in points from the bottom: body from x 2 to 16 and y 1 up, the inset line near y 9.3–10.3.
+	private static let minX: CGFloat = 2, maxX: CGFloat = 16, bottom: CGFloat = 1, backTop: CGFloat = 10.5, radius: CGFloat = 1.5
+	// Open: the front's top drops from the inset line to y 7, leans 2.5 pt right, and its bottom right moves in 1 pt.
+	private static let closedTop: CGFloat = 9.3, openTop: CGFloat = 7, lean: CGFloat = 2.5, narrow: CGFloat = 1, gap: CGFloat = 1
 
 	static func image(openness t: CGFloat) -> NSImage {
 		guard t > 0 else { return symbol }
 		let image = NSImage(size: symbol.size, flipped: false) { bounds in
 			guard let context = NSGraphicsContext.current?.cgContext else { return false }
+			let front = frontCorners(openness: t)
 			context.beginTransparencyLayer(auxiliaryInfo: nil)
+			// The back panel: the symbol's tab and top edge, and a solid body below.
 			context.saveGState()
-			context.clip(to: CGRect(x: 0, y: lineTop, width: bounds.width, height: bounds.height - lineTop))
+			context.clip(to: CGRect(x: 0, y: backTop, width: bounds.width, height: bounds.height - backTop))
 			symbol.draw(in: bounds)
 			context.restoreGState()
 			context.setFillColor(.black)
-			let corners = frontCorners(openness: t)
-			context.addPath(backPath(frontRight: (corners.bottomRight, corners.topRight)))
+			context.addPath(backBody(front))
 			context.fillPath()
-			let front = rounded([(corners.topLeft, 0.9), (corners.topRight, 0.9), (corners.bottomRight, radius), (corners.bottomLeft, radius)])
+			// The gap: along the front's top edge and down its left edge, ending above the shared bottom corner.
 			context.setBlendMode(.clear)
 			context.setLineWidth(2 * gap)
+			context.setLineCap(.round)
 			context.setLineJoin(.round)
-			context.addPath(front)
+			let gapPath = CGMutablePath()
+			gapPath.move(to: CGPoint(x: front.topRight.x + gap, y: front.topRight.y))
+			gapPath.addArc(tangent1End: front.topLeft, tangent2End: front.bottomLeft, radius: 0.9)
+			gapPath.addLine(to: point(from: front.bottomLeft, to: front.topLeft, atHeight: bottom + 2.5))
+			context.addPath(gapPath)
 			context.strokePath()
 			context.setBlendMode(.normal)
-			context.addPath(front)
+			context.addPath(rounded([
+				(front.topLeft, 0.9), (front.topRight, 0.9), (front.bottomRight, radius), (front.bottomLeft, radius),
+			]))
 			context.fillPath()
 			context.endTransparencyLayer()
 			return true
@@ -208,23 +217,30 @@ private enum FolderIcon {
 		return image
 	}
 
-	/// The front panel's corners: closed, the symbol's own front; open, a parallelogram leaning right on the same baseline.
-	private static func frontCorners(openness t: CGFloat)
-		-> (topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint)
-	{
-		let top = lineBottom - drop * t, left = minX + inset * t, right = maxX - narrow * t, shift = lean * t
-		return (CGPoint(x: left + shift, y: top), CGPoint(x: right + shift, y: top), CGPoint(x: right, y: bottom), CGPoint(x: left, y: bottom))
+	private typealias Corners = (topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint)
+
+	private static func frontCorners(openness t: CGFloat) -> Corners {
+		let top = closedTop + (openTop - closedTop) * t, shift = lean * t, right = maxX - narrow * t
+		return (CGPoint(x: minX + shift, y: top), CGPoint(x: right + shift, y: top), CGPoint(x: right, y: bottom), CGPoint(x: minX, y: bottom))
 	}
 
-	/// The back panel's body below the symbol's inset line. Its right edge follows the front's, so none of it shows past the front.
-	private static func backPath(frontRight: (bottom: CGPoint, top: CGPoint)) -> CGPath {
-		let slope = (frontRight.top.x - frontRight.bottom.x) / (frontRight.top.y - frontRight.bottom.y)
-		let meet = min(frontRight.top.y, frontRight.bottom.y + (maxX - frontRight.bottom.x) / max(slope, 0.001))
-		let crossing = CGPoint(x: min(maxX, frontRight.bottom.x + slope * (meet - frontRight.bottom.y)), y: meet)
+	/// The back body, from the bottom up to the symbol's top part. Its right edge stops at the front's, so none of it shows past the front.
+	private static func backBody(_ front: Corners) -> CGPath {
+		let crossing = point(from: front.bottomRight, to: front.topRight, atX: maxX)
+		let rightBottom = crossing.y < front.topRight.y ? crossing : CGPoint(x: maxX, y: front.topRight.y)
 		return rounded([
-			(CGPoint(x: minX, y: lineTop + 0.6), 0), (CGPoint(x: maxX, y: lineTop + 0.6), 0), (CGPoint(x: maxX, y: crossing.y), 0),
-			(crossing, 0), (frontRight.bottom, 0), (CGPoint(x: minX, y: bottom), radius),
+			(CGPoint(x: minX, y: backTop + 0.5), 0), (CGPoint(x: maxX, y: backTop + 0.5), 0), (rightBottom, 0),
+			(front.bottomRight, 0), (front.bottomLeft, radius),
 		])
+	}
+
+	private static func point(from a: CGPoint, to b: CGPoint, atHeight y: CGFloat) -> CGPoint {
+		CGPoint(x: a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), y: y)
+	}
+
+	private static func point(from a: CGPoint, to b: CGPoint, atX x: CGFloat) -> CGPoint {
+		guard b.x != a.x else { return CGPoint(x: x, y: .infinity) }
+		return CGPoint(x: x, y: a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x))
 	}
 
 	/// A closed polygon with each corner rounded by its own radius.
