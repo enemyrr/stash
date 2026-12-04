@@ -170,33 +170,30 @@ final class StatusItem: NSObject, NSMenuDelegate {
 }
 
 /// The menu bar folder: `folder.fill`, opened by `openness` from 0 (closed) to 1.
-/// Opening keeps the symbol's back panel and swings its front panel forward: sheared right, lowered, and turned clockwise.
+/// Open, the front panel leans right as a parallelogram on the same baseline, and the back panel shows behind it.
 private enum FolderIcon {
 	private static let symbol = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Stash")!
 	// Measured on the 18×14 pt symbol, in points from the bottom.
 	private static let lineTop: CGFloat = 10.3, lineBottom: CGFloat = 9.3, bottom: CGFloat = 1
 	private static let minX: CGFloat = 1.9, maxX: CGFloat = 16, radius: CGFloat = 1.8
-	private static let shear: CGFloat = 0.3, squash: CGFloat = 0.28, angle: CGFloat = 5, narrow: CGFloat = 0.1
+	private static let lean: CGFloat = 2.8, drop: CGFloat = 2.4, inset: CGFloat = 1.6, narrow: CGFloat = 0.6, gap: CGFloat = 1
 
 	static func image(openness t: CGFloat) -> NSImage {
 		guard t > 0 else { return symbol }
 		let image = NSImage(size: symbol.size, flipped: false) { bounds in
 			guard let context = NSGraphicsContext.current?.cgContext else { return false }
 			context.beginTransparencyLayer(auxiliaryInfo: nil)
-			// The back panel: the symbol above its inset line, and a solid body below it.
 			context.saveGState()
 			context.clip(to: CGRect(x: 0, y: lineTop, width: bounds.width, height: bounds.height - lineTop))
 			symbol.draw(in: bounds)
 			context.restoreGState()
 			context.setFillColor(.black)
-			context.addPath(CGPath(
-				roundedRect: CGRect(x: minX, y: bottom, width: maxX - minX, height: lineTop + 0.6 - bottom),
-				cornerWidth: radius, cornerHeight: radius, transform: nil))
+			let corners = frontCorners(openness: t)
+			context.addPath(backPath(frontRight: (corners.bottomRight, corners.topRight)))
 			context.fillPath()
-			// The front panel, cut free with a gap.
-			let front = frontPath(openness: t)
+			let front = rounded([(corners.topLeft, 0.9), (corners.topRight, 0.9), (corners.bottomRight, radius), (corners.bottomLeft, radius)])
 			context.setBlendMode(.clear)
-			context.setLineWidth(2 * 0.9 * min(t * 3, 1))
+			context.setLineWidth(2 * gap)
 			context.setLineJoin(.round)
 			context.addPath(front)
 			context.strokePath()
@@ -211,21 +208,33 @@ private enum FolderIcon {
 		return image
 	}
 
-	/// The front panel's outline, swung open around its bottom left corner.
-	private static func frontPath(openness t: CGFloat) -> CGPath {
-		let width = (maxX - minX) * (1 - narrow * t), height = lineBottom - bottom
-		let transform = CGAffineTransform(a: 1, b: 0, c: shear * t, d: 1 - squash * t, tx: 0, ty: 0)
-			.concatenating(CGAffineTransform(rotationAngle: -angle * t * .pi / 180))
-			.concatenating(CGAffineTransform(translationX: minX, y: bottom))
-		let corners = [
-			(CGPoint(x: 0, y: height), 0.8), (CGPoint(x: width, y: height), 0.8),
-			(CGPoint(x: width, y: 0), radius), (CGPoint(x: 0, y: 0), radius),
-		]
+	/// The front panel's corners: closed, the symbol's own front; open, a parallelogram leaning right on the same baseline.
+	private static func frontCorners(openness t: CGFloat)
+		-> (topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint)
+	{
+		let top = lineBottom - drop * t, left = minX + inset * t, right = maxX - narrow * t, shift = lean * t
+		return (CGPoint(x: left + shift, y: top), CGPoint(x: right + shift, y: top), CGPoint(x: right, y: bottom), CGPoint(x: left, y: bottom))
+	}
+
+	/// The back panel's body below the symbol's inset line. Its right edge follows the front's, so none of it shows past the front.
+	private static func backPath(frontRight: (bottom: CGPoint, top: CGPoint)) -> CGPath {
+		let slope = (frontRight.top.x - frontRight.bottom.x) / (frontRight.top.y - frontRight.bottom.y)
+		let meet = min(frontRight.top.y, frontRight.bottom.y + (maxX - frontRight.bottom.x) / max(slope, 0.001))
+		let crossing = CGPoint(x: min(maxX, frontRight.bottom.x + slope * (meet - frontRight.bottom.y)), y: meet)
+		return rounded([
+			(CGPoint(x: minX, y: lineTop + 0.6), 0), (CGPoint(x: maxX, y: lineTop + 0.6), 0), (CGPoint(x: maxX, y: crossing.y), 0),
+			(crossing, 0), (frontRight.bottom, 0), (CGPoint(x: minX, y: bottom), radius),
+		])
+	}
+
+	/// A closed polygon with each corner rounded by its own radius.
+	private static func rounded(_ corners: [(CGPoint, CGFloat)]) -> CGPath {
 		let path = CGMutablePath()
-		path.move(to: CGPoint(x: 0, y: height / 2), transform: transform)
+		let last = corners[corners.count - 1].0, first = corners[0].0
+		path.move(to: CGPoint(x: (last.x + first.x) / 2, y: (last.y + first.y) / 2))
 		for (index, corner) in corners.enumerated() {
 			let next = corners[(index + 1) % corners.count].0
-			path.addArc(tangent1End: corner.0, tangent2End: next, radius: corner.1, transform: transform)
+			if corner.1 > 0 { path.addArc(tangent1End: corner.0, tangent2End: next, radius: corner.1) } else { path.addLine(to: corner.0) }
 		}
 		path.closeSubpath()
 		return path
