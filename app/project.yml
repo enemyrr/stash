@@ -34,10 +34,13 @@ targets:
         CODE_SIGN_ENTITLEMENTS: app/stash-fs.entitlements
     dependencies:
       - target: StashFSModule
+      - target: StashFinderSync
       - package: StashCore
         product: S3Client
       - package: StashCore
         product: RcloneCrypt
+      - package: StashCore
+        product: LocalStore
       - package: StashCore
         product: SyncEngine
   StashFSModule:
@@ -63,3 +66,17 @@ targets:
         product: LocalStore
       - package: StashCore
         product: SyncEngine
+  StashFinderSync:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: finder-sync
+        excludes: ["*.plist", "*.entitlements"]
+      - path: shared/keep-attribute.swift
+    settings:
+      base:
+        PRODUCT_NAME: StashFinderSync
+        PRODUCT_BUNDLE_IDENTIFIER: $(STASH_BUNDLE_ID).findersync
+        INFOPLIST_FILE: finder-sync/info.plist
+        CODE_SIGN_ENTITLEMENTS: finder-sync/stash-finder-sync.entitlements
+        ENABLE_APP_SANDBOX: YES

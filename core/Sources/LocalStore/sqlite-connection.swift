@@ -70,9 +70,9 @@ final class Connection: @unchecked Sendable {
 	/// File work to run once the current transaction commits, such as unlinking cache files.
 	var afterCommit: [() -> Void] = []
 
-	init(path: String) throws {
+	init(path: String, readOnly: Bool = false) throws {
 		var handle: OpaquePointer?
-		let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX
+		let flags = (readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) | SQLITE_OPEN_NOMUTEX
 		let code = sqlite3_open_v2(path, &handle, flags, nil)
 		guard code == SQLITE_OK, let handle else {
 			let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
@@ -80,7 +80,8 @@ final class Connection: @unchecked Sendable {
 			throw StoreError.sqlite(code: code, message: message)
 		}
 		db = handle
-		sqlite3_busy_timeout(db, 5_000)
+		// Read-only connections serve other processes, such as the menu bar, which must not wait long.
+		sqlite3_busy_timeout(db, readOnly ? 100 : 5_000)
 	}
 
 	deinit {

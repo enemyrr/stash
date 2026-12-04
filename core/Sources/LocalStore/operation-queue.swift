@@ -80,6 +80,7 @@ extension LocalStore {
 
 			switch op.kind {
 			case .upload, .mkdir:
+				if op.kind == .upload { try db.noteUploaded(op.itemId) }
 				// Uploads send the item's mtime, so the new version's metadata mtime is known.
 				try db.run(
 					"UPDATE items SET remote_key = ?1, remote_etag = ?2, meta_etag = ?2, synced_at = ?3 WHERE id = ?4",
@@ -193,6 +194,7 @@ extension Connection {
 		case .mkdir, .delete:
 			break
 		}
+		if kind == .upload { try startUploadBatchIfIdle() }
 		try run("INSERT INTO ops (kind, item_id, key, from_key) VALUES (?, ?, ?, ?)", kind.rawValue, itemId, key, fromKey)
 	}
 
@@ -249,6 +251,10 @@ extension Connection {
 
 	/// Uploads and mkdirs of deleted items can never run. The queued delete covers them.
 	func dropContentOpsOfTombstones() throws {
-		try run("DELETE FROM ops WHERE kind IN (0, 1) AND state = 0 AND item_id IN (SELECT id FROM items WHERE state = 3)")
+		try run(
+			"""
+			DELETE FROM ops WHERE kind IN (0, 1) AND state = 0
+				AND EXISTS (SELECT 1 FROM items WHERE items.id = ops.item_id AND state = 3)
+			""")
 	}
 }

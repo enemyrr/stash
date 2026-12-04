@@ -10,6 +10,10 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	FSVolume.XattrOperations
 {
 	static let networkWait: Duration = .milliseconds(2500)
+	/// A request that needs the store's writer, or a file's lock, fails with EBUSY after waiting this long for it.
+	static let lockWait: Duration = .seconds(2)
+	/// statfs comes constantly, so cache usage is read at most this often.
+	static let usageMaxAge: Duration = .seconds(1)
 	/// A read of uncached bytes fails with EIO when no chunk of the file arrives for this long.
 	static let fetchStall: Duration = .seconds(10)
 	/// Read-ahead for files read in order, such as playing video.
@@ -24,6 +28,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	let engine: SyncEngine
 	private let nodes: NodeTable
 	private let root: StashNode
+	private let usage = OSAllocatedUnfairLock(initialState: UsageCache())
 	/// Read-only files served at the root: an empty .metadata_never_index so Spotlight leaves the volume alone,
 	/// and the volume icon.
 	private let virtualFiles: [String: StashNode] = [
@@ -57,12 +62,12 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		return capabilities
 	}
 
-	/// Capacity is the cache budget: unsynced data must fit in it.
+	/// Capacity is the cache budget: unsynced and kept data must fit in it.
 	var volumeStatistics: FSStatFSResult {
 		let stats = FSStatFSResult(fileSystemTypeName: "stashfs")
-		let usage = try? store.usage()
+		let usage = currentUsage()
 		let total = UInt64(store.cacheBudget)
-		let available = UInt64(max(0, store.cacheBudget - (usage?.dirtyBytes ?? 0)))
+		let available = UInt64(max(0, store.cacheBudget - (usage?.dirtyBytes ?? 0) - (usage?.keptBytes ?? 0)))
 		stats.blockSize = 4096
 		stats.ioSize = 1 << 20
 		stats.totalBytes = total
@@ -109,7 +114,13 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	}
 
 	func synchronize(flags: FSSyncFlags, replyHandler: @escaping ((any Error)?) -> Void) {
-		replyHandler(commitAll())
+		bounded {
+			Task {
+				if let error = commitAll() { return replyHandler(error) }
+				// Creates and mtime changes commit without a sync. Make them durable too.
+				do { try store.sync(); replyHandler(nil) } catch { replyHandler(error) }
+			}
+		}
 	}
 
 	// MARK: Items
@@ -137,7 +148,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	func reclaimItem(_ item: FSItem, replyHandler: @escaping ((any Error)?) -> Void) {
 		guard let node = item as? StashNode, node !== root, node.virtualContent == nil else { return replyHandler(nil) }
 		do {
-			try node.commit(to: store)
+			try bounded { try node.commit(to: store) }
 			nodes.remove(node)
 		} catch {
 			// The node keeps its buffered writes; the next sync or unmount tries again.
@@ -165,6 +176,8 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 				await engine.ensureListed(directory.id, timeout: Self.networkWait)
 			}
 			do {
+				// Buffered ends go first, as for one item's attributes, so a commit in between never shortens a size.
+				let pendingEnds = attributes == nil ? [:] : Dictionary(nodes.all.map { ($0.id, $0.pendingEnd) }) { $1 }
 				let item = try liveItem(directory.id)
 				var entries: [(name: String, item: Item)] = []
 				var after: String?
@@ -185,7 +198,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 						itemType: isDirectory ? .directory : .file,
 						itemID: FSItem.Identifier(rawValue: UInt64(entry.item.id) + 1)!,
 						nextCookie: FSDirectoryCookie(rawValue: UInt64(index + 1)),
-						attributes: attributes == nil ? nil : makeAttributes(entry.item, pendingEnd: nodes.existing(entry.item.id)?.pendingEnd ?? 0))
+						attributes: attributes == nil ? nil : makeAttributes(entry.item, pendingEnd: pendingEnds[entry.item.id] ?? 0))
 					if !packed { break }
 				}
 				replyHandler(FSDirectoryVerifier(rawValue: 1), nil)
@@ -203,17 +216,21 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		}
 		guard type == .file || type == .directory else { return replyHandler(nil, nil, POSIXError(.ENOTSUP)) }
 		guard string != Self.spotlightName else { return replyHandler(nil, nil, POSIXError(.EPERM)) }
-		do {
-			let mode = newAttributes.isValid(.mode) ? UInt16(newAttributes.mode & 0o7777) : nil
-			let item = type == .directory
-				? try store.createDirectory(in: directory.id, name: string, mode: mode ?? 0o755)
-				: try store.createFile(in: directory.id, name: string, mode: mode ?? 0o644)
-			let node = nodes.node(item.id, isDirectory: item.isDirectory)
-			if !item.isDirectory { node.setOpenForWrite(false) }
-			engine.kick()
-			replyHandler(node, name, nil)
-		} catch {
-			replyHandler(nil, nil, Self.posixError(error))
+		let mode = newAttributes.isValid(.mode) ? UInt16(newAttributes.mode & 0o7777) : nil
+		bounded {
+			Task {
+				do {
+					let item = type == .directory
+						? try store.createDirectory(in: directory.id, name: string, mode: mode ?? 0o755)
+						: try store.createFile(in: directory.id, name: string, mode: mode ?? 0o644)
+					let node = nodes.node(item.id, isDirectory: item.isDirectory)
+					if !item.isDirectory { node.setOpenForWrite(false) }
+					engine.kick()
+					replyHandler(node, name, nil)
+				} catch {
+					replyHandler(nil, nil, Self.posixError(error))
+				}
+			}
 		}
 	}
 
@@ -221,15 +238,18 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		guard let node = item as? StashNode, node !== root, node.virtualContent == nil else {
 			return replyHandler(POSIXError(.EPERM))
 		}
-		Task {
-			do {
-				if node.isDirectory { try await checkRemovable(node.id) }
-				node.discardPending()
-				try store.delete(node.id)
-				engine.kick()
-				replyHandler(nil)
-			} catch {
-				replyHandler(Self.posixError(error))
+		bounded {
+			Task {
+				do {
+					if node.isDirectory { try await checkRemovable(node.id) }
+					// After the delete, so a delete that fails keeps the buffered writes.
+					try store.delete(node.id)
+					node.discardPending()
+					engine.kick()
+					replyHandler(nil)
+				} catch {
+					replyHandler(Self.posixError(error))
+				}
 			}
 		}
 	}
@@ -239,46 +259,50 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 			let name = destinationName.string, node.virtualContent == nil
 		else { return replyHandler(nil, POSIXError(.EINVAL)) }
 		guard name != Self.spotlightName else { return replyHandler(nil, POSIXError(.EPERM)) }
-		Task {
-			do {
-				if let target = overItem as? StashNode, target.isDirectory { try await checkRemovable(target.id) }
-				try store.rename(node.id, to: destination.id, name: name)
-				engine.kick()
-				replyHandler(destinationName, nil)
-			} catch {
-				replyHandler(nil, Self.posixError(error))
+		bounded {
+			Task {
+				do {
+					if let target = overItem as? StashNode, target.isDirectory { try await checkRemovable(target.id) }
+					try store.rename(node.id, to: destination.id, name: name)
+					engine.kick()
+					replyHandler(destinationName, nil)
+				} catch {
+					replyHandler(nil, Self.posixError(error))
+				}
 			}
 		}
 	}
 
 	func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem, replyHandler: @escaping (FSItem.Attributes?, (any Error)?) -> Void) {
 		guard let node = item as? StashNode, node.virtualContent == nil else { return replyHandler(nil, POSIXError(.EPERM)) }
-		Task {
-			do {
-				if newAttributes.isValid(.size) {
-					let size = Int64(newAttributes.size)
-					do {
-						try node.flushed(to: store) { try store.truncate(node.id, to: size) }
-					} catch StoreError.blocksMissing {
-						try await engine.ensureResident(node.id, stall: Self.fetchStall)
-						try node.flushed(to: store) { try store.truncate(node.id, to: size) }
+		bounded {
+			Task {
+				do {
+					if newAttributes.isValid(.size) {
+						let size = Int64(newAttributes.size)
+						do {
+							try node.flushed(to: store) { try store.truncate(node.id, to: size) }
+						} catch StoreError.blocksMissing {
+							try await engine.ensureResident(node.id, stall: Self.fetchStall)
+							try node.flushed(to: store) { try store.truncate(node.id, to: size) }
+						}
+						engine.kick()
 					}
-					engine.kick()
+					if newAttributes.isValid(.modifyTime) {
+						// Buffered writes go first, so they don't bump the mtime set here.
+						let time = newAttributes.modifyTime
+						let mtime = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
+						try node.flushed(to: store) { try store.setMtime(node.id, to: mtime) }
+						engine.kick()
+					}
+					// Other times, mode, and flags are accepted but not stored: LocalStore has no setter for them yet.
+					newAttributes.consumedAttributes = [
+						.size, .mode, .uid, .gid, .flags, .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
+					]
+					replyHandler(try attributes(of: node), nil)
+				} catch {
+					replyHandler(nil, Self.posixError(error))
 				}
-				if newAttributes.isValid(.modifyTime) {
-					// Buffered writes go first, so they don't bump the mtime set here.
-					let time = newAttributes.modifyTime
-					let mtime = Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
-					try node.flushed(to: store) { try store.setMtime(node.id, to: mtime) }
-					engine.kick()
-				}
-				// Other times, mode, and flags are accepted but not stored: LocalStore has no setter for them yet.
-				newAttributes.consumedAttributes = [
-					.size, .mode, .uid, .gid, .flags, .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
-				]
-				replyHandler(try attributes(of: node), nil)
-			} catch {
-				replyHandler(nil, Self.posixError(error))
 			}
 		}
 	}
@@ -320,12 +344,16 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		guard let node = item as? StashNode, !node.isDirectory, node.virtualContent == nil else { return replyHandler(nil) }
 		guard !modes.contains(.write) else { return replyHandler(nil) }
 		node.setOpenForWrite(false)
-		do {
-			try node.commit(to: store)
-			engine.kick()
-			replyHandler(nil)
-		} catch {
-			replyHandler(Self.posixError(error))
+		bounded {
+			Task {
+				do {
+					try node.commit(to: store)
+					engine.kick()
+					replyHandler(nil)
+				} catch {
+					replyHandler(Self.posixError(error))
+				}
+			}
 		}
 	}
 
@@ -338,24 +366,26 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 			_ = buffer.withUnsafeMutableBytes { data.copyBytes(to: $0) }
 			return replyHandler(data.count, nil)
 		}
-		Task {
-			do {
-				try node.commit(to: store)
-				var result = try store.read(node.id, range: range)
-				// A second round covers a version that changed during the first.
-				for _ in 0..<2 {
-					guard case .missing = result else { break }
-					let started = ContinuousClock.now
-					try await engine.fetch(node.id, range: range, stall: Self.fetchStall)
-					Self.log.debug("Read \(node.id) at \(offset) for \(length) waited \(ContinuousClock.now - started, privacy: .public)")
-					result = try store.read(node.id, range: range)
+		bounded {
+			Task {
+				do {
+					try node.commit(to: store)
+					var result = try store.read(node.id, range: range)
+					// A second round covers a version that changed during the first.
+					for _ in 0..<2 {
+						guard case .missing = result else { break }
+						let started = ContinuousClock.now
+						try await engine.fetch(node.id, range: range, stall: Self.fetchStall)
+						Self.log.debug("Read \(node.id) at \(offset) for \(length) waited \(ContinuousClock.now - started, privacy: .public)")
+						result = try store.read(node.id, range: range)
+					}
+					if node.noteRead(range) { engine.prefetch(node.id, range: range.upperBound..<range.upperBound + Self.readAhead) }
+					guard case let .data(data) = result else { return replyHandler(0, POSIXError(.EIO)) }
+					_ = buffer.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+					replyHandler(data.count, nil)
+				} catch {
+					replyHandler(0, Self.posixError(error))
 				}
-				if node.noteRead(range) { engine.prefetch(node.id, range: range.upperBound..<range.upperBound + Self.readAhead) }
-				guard case let .data(data) = result else { return replyHandler(0, POSIXError(.EIO)) }
-				_ = buffer.withUnsafeMutableBytes { data.copyBytes(to: $0) }
-				replyHandler(data.count, nil)
-			} catch {
-				replyHandler(0, Self.posixError(error))
 			}
 		}
 	}
@@ -365,7 +395,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 			return replyHandler(0, POSIXError(.EISDIR))
 		}
 		do {
-			try node.write(contents, at: Int64(offset), to: store)
+			try bounded { try node.write(contents, at: Int64(offset), to: store) }
 			engine.kick()
 			replyHandler(contents.count, nil)
 		} catch {
@@ -382,14 +412,40 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		return info
 	}()
 
-	/// Accepted and dropped: without xattr support the kernel would write AppleDouble `._` files.
+	/// Other attributes are accepted and dropped: without xattr support the kernel would write AppleDouble `._` files.
 	func getXattr(named name: FSFileName, of item: FSItem, replyHandler: @escaping (Data?, (any Error)?) -> Void) {
+		if name.string == KeepAttribute.name, let node = item as? StashNode, node.virtualContent == nil {
+			do {
+				let state: KeepAttribute.State? = switch try store.keepState(node.id) {
+				case .kept: .kept
+				case .inherited: .inherited
+				case .none: nil
+				}
+				return replyHandler(state.map { Data($0.rawValue.utf8) }, state == nil ? POSIXError(.ENOATTR) : nil)
+			} catch {
+				return replyHandler(nil, Self.posixError(error))
+			}
+		}
 		guard item === root, name.string == XATTR_FINDERINFO_NAME else { return replyHandler(nil, POSIXError(.ENOATTR)) }
 		replyHandler(Self.rootFinderInfo, nil)
 	}
 
 	func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy, replyHandler: @escaping ((any Error)?) -> Void) {
-		replyHandler(nil)
+		guard name.string == KeepAttribute.name, let node = item as? StashNode, node.virtualContent == nil else {
+			return replyHandler(nil)
+		}
+		let keep = value != nil && policy != .delete
+		bounded {
+			Task {
+				do {
+					try store.setKeep(node.id, keep)
+					if keep { engine.downloadKept() }
+					replyHandler(nil)
+				} catch {
+					replyHandler(Self.posixError(error))
+				}
+			}
+		}
 	}
 
 	func listXattrs(of item: FSItem, replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void) {
@@ -397,6 +453,43 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	}
 
 	// MARK: Helpers
+
+	/// Runs `body`, and the tasks it starts, with every wait for the store's writer or a file lock bounded by `lockWait`.
+	/// Requests then fail with EBUSY instead of hanging behind slow background work. Unmount still waits for it.
+	@discardableResult
+	private func bounded<T>(_ body: () throws -> T) rethrows -> T {
+		try LocalStore.$lockTimeout.withValue(Self.lockWait, operation: body)
+	}
+
+	private struct UsageCache: Sendable {
+		var usage: CacheUsage?
+		var readAt: ContinuousClock.Instant?
+		var isReading = false
+	}
+
+	/// Cache usage at most `usageMaxAge` old. Only the first call reads it on FSKit's queue; later ones return the
+	/// last value at once and refresh it in the background.
+	private func currentUsage() -> CacheUsage? {
+		let (cached, isDue) = usage.withLock { cache in
+			let isDue = !cache.isReading && cache.readAt.map { ContinuousClock.now - $0 >= Self.usageMaxAge } ?? true
+			if isDue { cache.isReading = true }
+			return (cache.usage, isDue)
+		}
+		guard isDue else { return cached }
+		guard cached != nil else { return readUsage() }
+		DispatchQueue.global(qos: .utility).async { _ = self.readUsage() }
+		return cached
+	}
+
+	private func readUsage() -> CacheUsage? {
+		let fresh = try? store.usage()
+		return usage.withLock { cache in
+			cache.isReading = false
+			cache.readAt = ContinuousClock.now
+			cache.usage = fresh ?? cache.usage
+			return cache.usage
+		}
+	}
 
 	private func liveItem(_ id: Int64) throws -> Item {
 		guard let item = try store.item(id), item.state != .deletedPending else { throw StoreError.notFound }
@@ -417,7 +510,8 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 			attributes.parentID = root.fileID
 			return attributes
 		}
-		return try node.withPendingEnd { try makeAttributes(liveItem(node.id), pendingEnd: $0) }
+		let pendingEnd = node.pendingEnd
+		return try makeAttributes(liveItem(node.id), pendingEnd: pendingEnd)
 	}
 
 	private func makeAttributes(_ item: Item, pendingEnd: Int64) -> FSItem.Attributes {

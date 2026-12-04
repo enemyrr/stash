@@ -1,9 +1,10 @@
 import Foundation
 
-/// Content cache: one sparse file per item under `cache/`, 1 MiB blocks, present-blocks bitmap in SQLite.
+/// Content cache: one sparse file per item under `cache/` (see `cacheFile`), 1 MiB blocks, present-blocks bitmap in SQLite.
 ///
-/// Durability order: file data is flushed with F_FULLFSYNC before the commit that marks it present,
-/// and files are unlinked only after the commit that clears their bitmap.
+/// Durability order: file data is synced with a barrier before the commit that marks it present, so it reaches
+/// stable storage no later than that commit, whose F_FULLFSYNC makes both durable. Files are unlinked only after
+/// the commit that clears their bitmap.
 extension LocalStore {
 	/// Returns cached bytes, or the ranges to fetch. Never waits on the network.
 	/// The range is clamped to the file size.
@@ -105,7 +106,7 @@ extension LocalStore {
 				let fd = open(file.path, O_RDONLY)
 				guard fd >= 0 else { throw StoreError.io(errno: errno) }
 				defer { close(fd) }
-				try fullSync(fd)
+				try barrierSync(fd)
 				guard Darwin.rename(file.path, cacheFile(id)) == 0 else { throw StoreError.io(errno: errno) }
 				try db.saveCache(info, blocks: blocks, size: info.size, remoteSize: info.remoteSize, cacheEtag: etag)
 				return true
@@ -114,49 +115,62 @@ extension LocalStore {
 	}
 
 	public func usage() throws -> CacheUsage {
-		try withReader { try $0.usage(budget: cacheBudget) }
+		try withReader { db in
+			var usage = try db.usage(budget: cacheBudget)
+			usage.keptBytes = try db.keptBytes()
+			return usage
+		}
 	}
 
 	/// Evicts clean cached content, least recently used first, until the cache holds at most `bytes`.
-	/// Dirty items are never evicted. Returns the bytes freed.
+	/// Dirty items and fully cached kept items are never evicted. Returns the bytes freed.
 	@discardableResult
 	public func evictCache(toBytes bytes: Int64) throws -> Int64 {
 		try withWriter { db in
 			try flushAccessTimes(db)
 			let usage = try db.usage(budget: cacheBudget)
 			let excess = usage.cleanBytes + usage.dirtyBytes - bytes
-			return excess > 0 ? try evictClean(db, atLeast: excess, except: nil) : 0
+			return excess > 0 ? try evictClean(db, atLeast: excess, except: nil, sparingKept: true) : 0
 		}
 	}
 
 	// MARK: Space
 
 	/// Makes room for `info` to hold `bytes` of cache, evicting clean content of other items.
-	/// Throws `noSpace` when dirty data alone would exceed the budget.
+	/// Dirty data may evict kept content, so written data never fails for it; downloads may not.
+	/// Throws `noSpace` when the data that can't be evicted would exceed the budget.
 	func reserveSpace(_ db: Connection, for info: CacheInfo, bytes: Int64, dirty: Bool) throws {
-		let wasDirty = info.state.isDirty
-		guard bytes > info.cachedBytes || dirty != wasDirty else { return }
+		guard bytes > info.cachedBytes || dirty != info.state.isDirty else { return }
 		let usage = try db.usage(budget: cacheBudget)
-		let otherDirty = usage.dirtyBytes - (wasDirty ? info.cachedBytes : 0)
-		let otherClean = usage.cleanBytes - (wasDirty ? 0 : info.cachedBytes)
-		guard otherDirty + bytes <= cacheBudget else { throw StoreError.noSpace }
-		let excess = otherDirty + otherClean + bytes - cacheBudget
-		if excess > 0 { _ = try evictClean(db, atLeast: excess, except: info.id) }
+		let excess = usage.cleanBytes + usage.dirtyBytes - info.cachedBytes + bytes - cacheBudget
+		guard excess > 0 else { return }
+		let fixed = dirty
+			? usage.dirtyBytes - (info.state.isDirty ? info.cachedBytes : 0)
+			: try db.unevictableBytes(except: info.id)
+		guard fixed + bytes <= cacheBudget else { throw StoreError.noSpace }
+		_ = try evictClean(db, atLeast: excess, except: info.id, sparingKept: !dirty)
 	}
 
-	private func evictClean(_ db: Connection, atLeast target: Int64, except: Int64?) throws -> Int64 {
+	/// Fully cached kept items go last, and not at all when `sparingKept`.
+	/// One query per group: the first walks `items_lru` and stops early, the second reads only kept items.
+	private func evictClean(_ db: Connection, atLeast target: Int64, except: Int64?, sparingKept: Bool) throws -> Int64 {
 		var victims: [Int64] = []
 		var freed: Int64 = 0
-		try db.each(
-			"""
-			SELECT id, cached_bytes FROM items
-			WHERE cached_bytes > 0 AND state IN (0, 4) AND id != ? ORDER BY last_access, id
-			""",
-			except ?? 0
-		) { row in
-			victims.append(row.int64(0))
-			freed += row.int64(1)
-			return freed < target
+		let isKept = "id IN kept AND content_state = 2"
+		for group in sparingKept ? ["NOT (\(isKept))"] : ["NOT (\(isKept))", isKept] where freed < target {
+			try db.each(
+				"""
+				WITH RECURSIVE \(Connection.keptItems)
+				SELECT id, cached_bytes FROM items
+				WHERE cached_bytes > 0 AND state IN (0, 4) AND id != ? AND \(group)
+				ORDER BY last_access, id
+				""",
+				except ?? 0
+			) { row in
+				victims.append(row.int64(0))
+				freed += row.int64(1)
+				return freed < target
+			}
 		}
 		for id in victims { try dropCache(db, id) }
 		return freed
@@ -183,15 +197,14 @@ extension LocalStore {
 
 	// MARK: Files
 
-	func cacheFile(_ id: Int64) -> String { cachePath + "/" + String(id) }
-
-	/// Opens the cache file for writing, runs `body`, then flushes it to stable storage.
+	/// Opens the cache file for writing, runs `body`, then syncs it with a barrier.
+	/// Call it inside a durable `withWriter`: its commit makes the data durable.
 	func writeCacheFile(_ id: Int64, _ body: (Int32) throws -> Void) throws {
 		let fd = open(cacheFile(id), O_WRONLY | O_CREAT, 0o600)
 		guard fd >= 0 else { throw StoreError.io(errno: errno) }
 		defer { close(fd) }
 		try body(fd)
-		try fullSync(fd)
+		try barrierSync(fd)
 	}
 
 	/// Returns `nil` when the cache file does not exist. Bytes past the file's end read as zeros.
@@ -233,8 +246,18 @@ func pwriteAll(_ fd: Int32, _ data: Data, at offset: Int64) throws {
 	}
 }
 
+/// Orders the file's data before every later write on the device, such as the WAL commit that records it.
+/// That commit's F_FULLFSYNC then makes both durable, so the data costs no drain of its own.
+/// Falls back to a full sync where barriers are unsupported.
+func barrierSync(_ fd: Int32) throws {
+	SyncStats.current?.barrierSyncs.add(1, ordering: .relaxed)
+	if fcntl(fd, F_BARRIERFSYNC) == 0 { return }
+	try fullSync(fd)
+}
+
 /// Flushes to stable storage. Falls back to fsync where F_FULLFSYNC is unsupported.
 func fullSync(_ fd: Int32) throws {
+	SyncStats.current?.fullSyncs.add(1, ordering: .relaxed)
 	if fcntl(fd, F_FULLFSYNC) == 0 { return }
 	guard fsync(fd) == 0 else { throw StoreError.io(errno: errno) }
 }

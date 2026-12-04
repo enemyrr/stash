@@ -37,6 +37,10 @@ public final class SyncEngine: Sendable {
 	static let maxRetryDelay: TimeInterval = 60
 	/// HEAD requests in flight per directory when reading modification times.
 	static let mtimeConcurrency = 8
+	/// Kept items are listed and downloaded again this often, to pick up remote changes in folders nobody visits.
+	static let keepInterval: TimeInterval = 300
+	/// A download of a kept file fails after this long without a chunk arriving.
+	static let keepStall: Duration = .seconds(30)
 
 	private struct ChunkKey: Hashable {
 		let id: Int64
@@ -58,6 +62,8 @@ public final class SyncEngine: Sendable {
 		var listedAt: [Int64: Date] = [:]
 		var visitedAt: [Int64: Date] = [:]
 		var isOffline = false
+		var keeping: Task<Void, Never>?
+		var isKeepDue = false
 	}
 
 	/// `shouldDeferUpload` holds back uploads of files that are still being written.
@@ -89,6 +95,9 @@ public final class SyncEngine: Sendable {
 		}
 		loop?.cancel()
 		await loop?.value
+		let keeping = state.withLock { $0.keeping }
+		keeping?.cancel()
+		await keeping?.value
 		let workers = state.withLock { Array($0.workers.values) }
 		for worker in workers { worker.cancel() }
 		for worker in workers { await worker.value }
@@ -101,11 +110,16 @@ public final class SyncEngine: Sendable {
 
 	private func runLoop() async {
 		var refreshedAt = Date.distantPast
+		var keptAt = Date.distantPast
 		while !Task.isCancelled {
 			startReadyOperations()
 			if Date().timeIntervalSince(refreshedAt) >= Self.listingTTL {
 				refreshedAt = Date()
 				refreshVisitedDirectories()
+			}
+			if Date().timeIntervalSince(keptAt) >= Self.keepInterval {
+				keptAt = Date()
+				downloadKept()
 			}
 			for _ in 0..<8 where !state.withLock({ $0.isKicked }) {
 				try? await Task.sleep(for: .milliseconds(250))
@@ -176,6 +190,8 @@ public final class SyncEngine: Sendable {
 				startMtimeFetch(dirId)
 			}
 			state.withLock { $0.listedAt[dirId] = listedAt }
+			// A running pass fetches what this listing added once its own listings are done.
+			if state.withLock({ $0.keeping == nil }), try store.keepState(dirId) != .none { downloadKept() }
 		} catch {
 			noteFailure(error, "List")
 		}
@@ -226,10 +242,12 @@ public final class SyncEngine: Sendable {
 	/// Caches `range` of a file, fetching its missing chunks at most `fetchWindow` at a time. Waits while chunks keep
 	/// arriving: throws `timedOut` after `stall` without one, and `offline` at once while offline, so callers such as
 	/// thumbnailers don't queue up behind the network. Fetches still running when this throws finish in the background.
+	/// Throws `CancellationError` instead of starting more chunks once the task is cancelled.
 	public func fetch(_ id: Int64, range: Range<Int64>, stall: Duration) async throws {
 		let start = ContinuousClock.now
 		var running: [Task<Void, any Error>] = []
 		for index in Self.chunks(range) {
+			try Task.checkCancellation()
 			if let task = try startChunk(id, index) { running.append(task) }
 			if running.count >= Self.fetchWindow { try await wait(for: running.removeFirst(), id, since: start, stall: stall) }
 		}
@@ -323,14 +341,67 @@ public final class SyncEngine: Sendable {
 		try store.fillCache(id, offset: range.lowerBound, data: data, etag: etag)
 	}
 
+	// MARK: Keep
+
+	/// Downloads everything below kept items in the background: lists their directories, including ones found on
+	/// the way, then fetches the files that aren't fully cached. A call while a pass runs starts another one after it.
+	public func downloadKept() {
+		state.withLock { state in
+			state.isKeepDue = true
+			guard state.keeping == nil else { return }
+			state.keeping = Task.detached { [self] in
+				while self.state.withLock({ state in
+					defer { state.isKeepDue = false }
+					if !state.isKeepDue || Task.isCancelled { state.keeping = nil }
+					return state.keeping != nil
+				}) {
+					await keepPass()
+				}
+			}
+		}
+	}
+
+	private func keepPass() async {
+		do {
+			var listed = Set<Int64>()
+			while !Task.isCancelled {
+				let due = try store.keptDirectories().filter { listed.insert($0).inserted }
+				if due.isEmpty { break }
+				for dirId in due where !Task.isCancelled
+					&& Date().timeIntervalSince(state.withLock { $0.listedAt[dirId] } ?? .distantPast) >= Self.listingTTL
+				{
+					_ = await startListing(dirId).result
+				}
+			}
+			for file in try store.keptFilesToFetch() where !Task.isCancelled {
+				do {
+					try await fetch(file.id, range: 0..<file.size, stall: Self.keepStall)
+				} catch is CancellationError {
+					return
+				} catch Failure.offline {
+					return
+				} catch {
+					Self.log.error("Keeping \(file.id) failed: \(String(describing: error), privacy: .public)")
+				}
+			}
+		} catch {
+			Self.log.error("Keep failed: \(String(describing: error), privacy: .public)")
+		}
+	}
+
 	// MARK: Operations
 
 	private func startReadyOperations() {
 		let free = Self.maxOperations - state.withLock { $0.workers.count }
 		guard free > 0 else { return }
 		let claimed: [SyncOperation]
+		// While uploads are paused only moves and deletes start. They are barriers, so the ones behind a paused
+		// upload wait too. The run loop reads the flag at least every 2 s, which picks up a resume.
+		let isPaused = store.isUploadPaused
 		do {
-			let ready = try store.nextBatch(limit: 32).filter { $0.kind != .upload || !shouldDeferUpload($0.itemId) }
+			let ready = try store.nextBatch(limit: 32).filter {
+				isPaused ? $0.kind == .move || $0.kind == .delete : $0.kind != .upload || !shouldDeferUpload($0.itemId)
+			}
 			guard !ready.isEmpty else { return }
 			claimed = try store.markInFlight(ready.prefix(free).map(\.id))
 		} catch {

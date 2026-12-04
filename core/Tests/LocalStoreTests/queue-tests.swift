@@ -246,4 +246,20 @@ import Testing
 		#expect(try store.queuedOperations().map(\.kind) == [.touch])
 		#expect(try store.item(file.id)?.mtime == Date(timeIntervalSince1970: 3))
 	}
+
+	@Test func pendingUploadsCountFilesNotOperations() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		let folder = try store.createDirectory(in: Item.rootId, name: "folder")
+		for name in ["a", "b", ".DS_Store"] {
+			let file = try store.createFile(in: folder.id, name: name)
+			try store.write(file.id, offset: 0, data: Data(name.utf8))
+		}
+		try store.rename(try #require(try store.lookup(parent: folder.id, name: "a")).id, to: folder.id, name: "c")
+		#expect(try LocalStore.uploadProgress(in: dir).pendingFiles == 2)
+		try syncAll(store)
+		#expect(try LocalStore.uploadProgress(in: dir).pendingFiles == 0)
+	}
 }

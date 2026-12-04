@@ -101,6 +101,15 @@ public struct CacheUsage: Sendable, Equatable {
 	public let cleanBytes: Int64
 	public let dirtyBytes: Int64
 	public let budget: Int64
+	/// Clean bytes of fully cached kept items, part of `cleanBytes`. Only `LocalStore.usage()` fills it in.
+	public var keptBytes: Int64 = 0
+}
+
+/// Whether an item stays cached: kept itself, kept through a folder above it, or neither.
+public enum KeepState: Sendable {
+	case none
+	case kept
+	case inherited
 }
 
 public enum StoreError: Error, Equatable, Sendable {
@@ -113,7 +122,7 @@ public enum StoreError: Error, Equatable, Sendable {
 	case invalidMove
 	/// A partial write touched blocks that are not cached. Fetch them and retry.
 	case blocksMissing([Range<Int64>])
-	/// Dirty data would exceed the cache budget (ENOSPC).
+	/// The data that can't be evicted would exceed the cache budget (ENOSPC).
 	case noSpace
 	case sqlite(code: Int32, message: String)
 	case io(errno: Int32)

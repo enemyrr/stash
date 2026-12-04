@@ -106,6 +106,37 @@ import Testing
 		#expect(bucket.keys == ["d/late.txt"])
 	}
 
+	@Test func pauseHoldsUploadsAndTheBarriersBehindThem() async throws {
+		bucket.put("first.txt", "1")
+		bucket.put("last.txt", "2")
+		await list()
+		try store.delete(try #require(try store.lookup(parent: Item.rootId, name: "first.txt")).id)
+		let file = try store.createFile(in: Item.rootId, name: "new.txt")
+		try store.write(file.id, offset: 0, data: Data("new".utf8))
+		try store.delete(try #require(try store.lookup(parent: Item.rootId, name: "last.txt")).id)
+		try LocalStore.setUploadPaused(true, in: directory)
+
+		engine.start()
+		defer { Task { [engine] in await engine.stop() } }
+
+		// The leading delete runs; the upload and the delete queued after it wait.
+		for _ in 0..<10 {
+			engine.kick()
+			try await Task.sleep(for: .milliseconds(100))
+		}
+		#expect(bucket.keys == ["last.txt"])
+		#expect(try store.queuedOperations().map(\.kind) == [.upload, .delete])
+
+		// A resume is picked up within the run loop's 2 s tick, without a kick.
+		try LocalStore.setUploadPaused(false, in: directory)
+		let deadline = Date().addingTimeInterval(4)
+		while try !store.queuedOperations().isEmpty {
+			guard Date() < deadline else { throw SyncEngine.Failure.timedOut }
+			try await Task.sleep(for: .milliseconds(50))
+		}
+		#expect(bucket.keys == ["new.txt"])
+	}
+
 	@Test func rcloneMtimeFormat() {
 		#expect(SyncEngine.rcloneMtime(Date(timeIntervalSince1970: 1_783_019_161.5)) == "1783019161.5")
 		#expect(SyncEngine.rcloneMtime(Date(timeIntervalSince1970: 1_783_019_160)) == "1783019160")

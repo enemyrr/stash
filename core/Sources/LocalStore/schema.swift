@@ -79,6 +79,21 @@ enum Schema {
 		-- Remote version whose metadata mtime is known: read with HEAD, or sent with our own upload.
 		ALTER TABLE items ADD COLUMN meta_etag TEXT;
 		""",
+		"""
+		-- Keep on This Mac: the item and everything below it stay cached.
+		ALTER TABLE items ADD COLUMN keep INTEGER NOT NULL DEFAULT 0;
+		""",
+		"""
+		-- Kept roots, so the kept CTE starts without a scan. Ops by key, for listings.
+		CREATE INDEX items_keep ON items(keep) WHERE keep = 1;
+		CREATE INDEX ops_key ON ops(key);
+		CREATE INDEX ops_from_key ON ops(from_key);
+		""",
+		"""
+		-- Files and bytes uploaded in the current batch. A batch ends when no upload is queued.
+		CREATE TABLE upload_batch (id INTEGER PRIMARY KEY CHECK (id = 1), files INTEGER NOT NULL, bytes INTEGER NOT NULL);
+		INSERT INTO upload_batch VALUES (1, 0, 0);
+		""",
 	]
 
 	static func migrate(_ db: Connection) throws {

@@ -91,9 +91,10 @@ extension LocalStore {
 
 	/// Sets the modification time, as `touch` or Finder do. A file that exists remotely gets it there too:
 	/// a queued upload sends it, otherwise a metadata-only `touch` operation does.
+	/// Not synced: a power loss may undo it, as any unsynced metadata change. The claim of its operation syncs it.
 	@discardableResult
 	public func setMtime(_ id: Int64, to mtime: Date) throws -> Item {
-		try withWriter { db in
+		try withWriter(durable: false) { db in
 			let item = try db.liveItem(id)
 			try db.run("UPDATE items SET mtime = ? WHERE id = ?", mtime.timeIntervalSince1970, id)
 			let hasQueuedUpload = try db.first(
@@ -164,11 +165,25 @@ extension LocalStore {
 		}
 	}
 
+	/// Makes every earlier change durable, including creates and mtimes, which commit without a sync:
+	/// their frames are written to the WAL, so draining it makes them durable.
+	public func sync() throws {
+		let fd = open(directory.appendingPathComponent("store.sqlite-wal").path, O_RDONLY)
+		guard fd >= 0 else {
+			if errno == ENOENT { return }
+			throw StoreError.io(errno: errno)
+		}
+		defer { close(fd) }
+		try fullSync(fd)
+	}
+
 	// MARK: Helpers
 
+	/// Not synced: a power loss may undo it, as an unsynced create. The first write, or the claim of its
+	/// operation, syncs it.
 	private func create(in parentId: Int64, name: String, isDirectory: Bool, mode: UInt16) throws -> Item {
 		try validate(name)
-		return try withWriter { db in
+		return try withWriter(durable: false) { db in
 			let parent = try db.liveItem(parentId)
 			guard parent.isDirectory else { throw StoreError.notDirectory }
 			guard try db.lookup(parentId, name) == nil, try db.remoteNameOwners(parentId, name).isEmpty else {

@@ -29,6 +29,7 @@ Encryption is optional and compatible with rclone crypt, so plain rclone can sti
 
 4. Open `app/StashFS.xcodeproj`, then build and run the `StashFS` scheme. The app is named `Stash`.
 5. Open **System Settings > General > Login Items & Extensions > File System Extensions**, then turn on **Stash**.
+6. To use **Keep on This Mac**, turn on the Finder extension. System Settings doesn't list it, so run `pluginkit -e use -i <bundle ID>.findersync` with your `STASH_BUNDLE_ID`.
 
 For a Developer ID build, archive the `StashFS` scheme and export it with `app/scripts/export-options.plist`.
 
@@ -48,22 +49,32 @@ The arguments are the path to `rclone.conf`, the name of the remote, and the nam
 
 ## Use the menu bar
 
-Stash runs in the menu bar and opens at login. The icon shows a crossed-out drive when a drive is not mounted. The menu mounts, ejects, and opens each drive. **Settings…** opens the drive list.
+Stash runs in the menu bar and opens at login. The icon shows a folder with a minus badge when a drive is not mounted. The menu mounts, ejects, and opens each drive. **Settings…** opens the drive list.
+
+Next to each drive's name, the menu shows **Uploading 3 files** while files wait to upload, and **Up to date** when none do. A drive that is not mounted shows **Not mounted · 3 files waiting** until it uploads them. The count includes files only. Moves, deletes, and new folders are not counted.
 
 If a drive unmounts without an eject, Stash mounts it again after 2 seconds, 10 seconds, 1 minute, and then every 5 minutes. A drive that you eject in Stash, in Finder, or with `diskutil` stays ejected until you click **Mount** or Stash starts again.
+
+## Keep files on this Mac
+
+Stash downloads a file when you open it, and removes downloaded files that you haven't used recently when the cache is full. To keep a file or a folder downloaded, Control-click it in Finder and choose **Keep on This Mac**. Choose it again to let Stash remove the downloaded copy when the cache is full.
+
+Stash downloads everything in a kept folder, including subfolders and files that are added later, while it fits in the drive's cache. Files that wait to upload always get space first, and Stash downloads kept files again once there is room. If a kept item is too big for the cache, Stash shows an error and doesn't keep it.
 
 ## How it works
 
 The app stores drive settings in its app group container and the keys in a shared Keychain group. The FSKit module serves each drive from local state and syncs with the bucket in the background:
 
-- `LocalStore` keeps the file tree in SQLite, caches file content in blocks, and queues uploads, moves, and deletes.
-- `SyncEngine` lists directories, drains the queue, and fetches file content on demand. Finder waits a bounded time for the network, then gets an error or the cached state.
+- `LocalStore` keeps the file tree in SQLite, caches file content in blocks, and queues uploads, moves, and deletes. Eviction skips downloaded kept items, unless new writes need the space.
+- `SyncEngine` lists directories, drains the queue, and fetches file content on demand. Finder waits a bounded time for the network, then gets an error or the cached state. Kept folders are listed and downloaded in the background, and again every 5 minutes.
 - `S3Client` talks to the bucket with AWS Signature Version 4. Every request has a timeout.
 - `RcloneCrypt` is a Swift implementation of the rclone crypt format, for both file content and names.
 
+The Finder extension in `finder-sync/` sets the `se.ribban.stash.keep` extended attribute on the item, and the FSKit module stores it as a flag in `LocalStore`. The menu bar reads the number of waiting uploads from each drive's store, read-only.
+
 When a file changed both locally and in the bucket, the local version keeps its name. The bucket version is saved next to it as `name (conflict YYYY-MM-DD).ext`.
 
-The Swift package in `core/` holds these four modules. The `app/` folder holds the host app, the FSKit module in `extension/`, and the code that both share in `shared/`.
+The Swift package in `core/` holds these four modules. The `app/` folder holds the host app, the FSKit module in `extension/`, the Finder extension in `finder-sync/`, and the shared code in `shared/`.
 
 ## Run the tests
 
