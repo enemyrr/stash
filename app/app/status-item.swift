@@ -13,6 +13,10 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	private var samples: [UUID: [(date: Date, bytes: Int64)]] = [:]
 	private static let speedWindow: TimeInterval = 20
 	private var refreshTimer: Timer?
+	private var symbol = "folder.fill"
+	/// How far the folder icon is open, from 0 to 1, and the timer moving it.
+	private var openness: CGFloat = 0
+	private var openTimer: Timer?
 
 	init(store: DriveStore, openSettings: @escaping () -> Void) {
 		self.store = store
@@ -25,14 +29,37 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	}
 
 	private func updateIcon() {
-		let symbol = withObservationTracking {
+		symbol = withObservationTracking {
 			if store.drives.isEmpty { "folder" }
 			else if store.drives.allSatisfy({ store.mountPoints[$0.id] != nil }) { "folder.fill" }
 			else { "folder.badge.minus" }
 		} onChange: { [weak self] in
 			Task { @MainActor in self?.updateIcon() }
 		}
-		item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Stash")
+		showIcon()
+	}
+
+	/// Only the mounted folder opens. The other states keep their symbol.
+	private func showIcon() {
+		item.button?.image = symbol == "folder.fill"
+			? FolderIcon.image(openness: 1 - pow(1 - openness, 3))
+			: NSImage(systemSymbolName: symbol, accessibilityDescription: "Stash")
+	}
+
+	/// Opens or closes the folder icon over 0.2 s.
+	private func animateFolder(open: Bool) {
+		openTimer?.invalidate()
+		let step: CGFloat = (open ? 1 : -1) / 12
+		let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+			MainActor.assumeIsolated {
+				guard let self else { return timer.invalidate() }
+				self.openness = min(max(self.openness + step, 0), 1)
+				self.showIcon()
+				if self.openness == (open ? 1 : 0) { timer.invalidate() }
+			}
+		}
+		RunLoop.main.add(timer, forMode: .common)
+		openTimer = timer
 	}
 
 	func menuNeedsUpdate(_ menu: NSMenu) {
@@ -68,6 +95,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
 
 	/// Refreshes the upload status every second while the menu is open.
 	func menuWillOpen(_ menu: NSMenu) {
+		animateFolder(open: true)
 		let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
 			MainActor.assumeIsolated { self?.updateRows() }
 		}
@@ -76,6 +104,7 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	}
 
 	func menuDidClose(_ menu: NSMenu) {
+		animateFolder(open: false)
 		refreshTimer?.invalidate()
 		refreshTimer = nil
 	}
@@ -137,6 +166,69 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	private static func remaining(_ seconds: Double) -> String {
 		let minutes = (seconds / 60).rounded(.up)
 		return minutes < 90 ? "~\(max(Int(minutes), 1)) min" : "~\(Int((seconds / 3600).rounded())) hr"
+	}
+}
+
+/// The menu bar folder: `folder.fill`, opened by `openness` from 0 (closed) to 1.
+/// Opening keeps the symbol's back panel and swings its front panel forward: sheared right, lowered, and turned clockwise.
+private enum FolderIcon {
+	private static let symbol = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Stash")!
+	// Measured on the 18×14 pt symbol, in points from the bottom.
+	private static let lineTop: CGFloat = 10.3, lineBottom: CGFloat = 9.3, bottom: CGFloat = 1
+	private static let minX: CGFloat = 1.9, maxX: CGFloat = 16, radius: CGFloat = 1.8
+	private static let shear: CGFloat = 0.3, squash: CGFloat = 0.28, angle: CGFloat = 5, narrow: CGFloat = 0.1
+
+	static func image(openness t: CGFloat) -> NSImage {
+		guard t > 0 else { return symbol }
+		let image = NSImage(size: symbol.size, flipped: false) { bounds in
+			guard let context = NSGraphicsContext.current?.cgContext else { return false }
+			context.beginTransparencyLayer(auxiliaryInfo: nil)
+			// The back panel: the symbol above its inset line, and a solid body below it.
+			context.saveGState()
+			context.clip(to: CGRect(x: 0, y: lineTop, width: bounds.width, height: bounds.height - lineTop))
+			symbol.draw(in: bounds)
+			context.restoreGState()
+			context.setFillColor(.black)
+			context.addPath(CGPath(
+				roundedRect: CGRect(x: minX, y: bottom, width: maxX - minX, height: lineTop + 0.6 - bottom),
+				cornerWidth: radius, cornerHeight: radius, transform: nil))
+			context.fillPath()
+			// The front panel, cut free with a gap.
+			let front = frontPath(openness: t)
+			context.setBlendMode(.clear)
+			context.setLineWidth(2 * 0.9 * min(t * 3, 1))
+			context.setLineJoin(.round)
+			context.addPath(front)
+			context.strokePath()
+			context.setBlendMode(.normal)
+			context.addPath(front)
+			context.fillPath()
+			context.endTransparencyLayer()
+			return true
+		}
+		image.isTemplate = true
+		image.accessibilityDescription = "Stash"
+		return image
+	}
+
+	/// The front panel's outline, swung open around its bottom left corner.
+	private static func frontPath(openness t: CGFloat) -> CGPath {
+		let width = (maxX - minX) * (1 - narrow * t), height = lineBottom - bottom
+		let transform = CGAffineTransform(a: 1, b: 0, c: shear * t, d: 1 - squash * t, tx: 0, ty: 0)
+			.concatenating(CGAffineTransform(rotationAngle: -angle * t * .pi / 180))
+			.concatenating(CGAffineTransform(translationX: minX, y: bottom))
+		let corners = [
+			(CGPoint(x: 0, y: height), 0.8), (CGPoint(x: width, y: height), 0.8),
+			(CGPoint(x: width, y: 0), radius), (CGPoint(x: 0, y: 0), radius),
+		]
+		let path = CGMutablePath()
+		path.move(to: CGPoint(x: 0, y: height / 2), transform: transform)
+		for (index, corner) in corners.enumerated() {
+			let next = corners[(index + 1) % corners.count].0
+			path.addArc(tangent1End: corner.0, tangent2End: next, radius: corner.1, transform: transform)
+		}
+		path.closeSubpath()
+		return path
 	}
 }
 
