@@ -170,14 +170,15 @@ final class StatusItem: NSObject, NSMenuDelegate {
 }
 
 /// The menu bar folder: `folder.fill`, opened by `openness` from 0 (closed) to 1.
-/// Open, the front panel leans right on the shared baseline, and the back panel shows above and to its left.
-/// Open-state edges sit on the 2x pixel grid so they stay as sharp as the symbol.
+/// Open, the whole symbol stays as the back panel, so its outline is Apple's own. Its inset line is filled,
+/// and a front panel leaning right on the shared baseline is drawn over it with a gap.
 private enum FolderIcon {
 	private static let symbol = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Stash")!
-	// The 18×14 pt symbol, in points from the bottom: body from x 2 to 16 and y 1 up, the inset line near y 9.3–10.3.
-	private static let minX: CGFloat = 2, maxX: CGFloat = 16, bottom: CGFloat = 1, backTop: CGFloat = 10.5, radius: CGFloat = 1.5
-	// Open: the front's top drops from the inset line to y 7, leans 2.5 pt right, and its bottom right moves in 1 pt.
-	private static let closedTop: CGFloat = 9.3, openTop: CGFloat = 7, lean: CGFloat = 2.5, narrow: CGFloat = 1, gap: CGFloat = 1
+	// The 18×14 pt symbol, in points from the bottom: body from x 2 to 16 and y 1 up; the inset line spans x 3.3–14.4 near y 9.3–10.3.
+	private static let minX: CGFloat = 2, maxX: CGFloat = 16, bottom: CGFloat = 1, radius: CGFloat = 1.5
+	private static let insetLine = CGRect(x: 2.3, y: 8.6, width: 13.4, height: 2.3)
+	// Open: the front's top drops from the inset line to y 7, leans 3 pt right, and its bottom right moves in 1.5 pt.
+	private static let closedTop: CGFloat = 9.3, openTop: CGFloat = 7, lean: CGFloat = 3, narrow: CGFloat = 1.5, gap: CGFloat = 1
 
 	static func image(openness t: CGFloat) -> NSImage {
 		guard t > 0 else { return symbol }
@@ -185,16 +186,15 @@ private enum FolderIcon {
 			guard let context = NSGraphicsContext.current?.cgContext else { return false }
 			let front = frontCorners(openness: t)
 			context.beginTransparencyLayer(auxiliaryInfo: nil)
-			// The back panel: the symbol's tab and top edge, and a solid body below.
-			context.saveGState()
-			context.clip(to: CGRect(x: 0, y: backTop, width: bounds.width, height: bounds.height - backTop))
 			symbol.draw(in: bounds)
-			context.restoreGState()
 			context.setFillColor(.black)
-			context.addPath(backBody(front))
+			context.fill(insetLine)
+			// Clear the back that would show past the front's right edge.
+			context.setBlendMode(.clear)
+			let far = CGPoint(x: bounds.maxX + 1, y: front.topRight.y)
+			context.addPath(polygon([front.bottomRight, front.topRight, far, CGPoint(x: far.x, y: 0), CGPoint(x: front.bottomRight.x, y: 0)]))
 			context.fillPath()
 			// The gap: along the front's top edge and down its left edge, ending above the shared bottom corner.
-			context.setBlendMode(.clear)
 			context.setLineWidth(2 * gap)
 			context.setLineCap(.round)
 			context.setLineJoin(.round)
@@ -224,23 +224,15 @@ private enum FolderIcon {
 		return (CGPoint(x: minX + shift, y: top), CGPoint(x: right + shift, y: top), CGPoint(x: right, y: bottom), CGPoint(x: minX, y: bottom))
 	}
 
-	/// The back body, from the bottom up to the symbol's top part. Its right edge stops at the front's, so none of it shows past the front.
-	private static func backBody(_ front: Corners) -> CGPath {
-		let crossing = point(from: front.bottomRight, to: front.topRight, atX: maxX)
-		let rightBottom = crossing.y < front.topRight.y ? crossing : CGPoint(x: maxX, y: front.topRight.y)
-		return rounded([
-			(CGPoint(x: minX, y: backTop + 0.5), 0), (CGPoint(x: maxX, y: backTop + 0.5), 0), (rightBottom, 0),
-			(front.bottomRight, 0), (front.bottomLeft, radius),
-		])
-	}
-
 	private static func point(from a: CGPoint, to b: CGPoint, atHeight y: CGFloat) -> CGPoint {
 		CGPoint(x: a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y), y: y)
 	}
 
-	private static func point(from a: CGPoint, to b: CGPoint, atX x: CGFloat) -> CGPoint {
-		guard b.x != a.x else { return CGPoint(x: x, y: .infinity) }
-		return CGPoint(x: x, y: a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x))
+	private static func polygon(_ points: [CGPoint]) -> CGPath {
+		let path = CGMutablePath()
+		path.addLines(between: points)
+		path.closeSubpath()
+		return path
 	}
 
 	/// A closed polygon with each corner rounded by its own radius.
@@ -250,7 +242,7 @@ private enum FolderIcon {
 		path.move(to: CGPoint(x: (last.x + first.x) / 2, y: (last.y + first.y) / 2))
 		for (index, corner) in corners.enumerated() {
 			let next = corners[(index + 1) % corners.count].0
-			if corner.1 > 0 { path.addArc(tangent1End: corner.0, tangent2End: next, radius: corner.1) } else { path.addLine(to: corner.0) }
+			path.addArc(tangent1End: corner.0, tangent2End: next, radius: corner.1)
 		}
 		path.closeSubpath()
 		return path
