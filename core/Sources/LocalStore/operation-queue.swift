@@ -2,29 +2,39 @@ import Foundation
 
 /// The durable operation queue the sync engine drains to S3.
 ///
-/// Ordering: moves and deletes are barriers. A barrier runs only when every earlier operation has
-/// finished, and nothing after it runs until it completes. Uploads and mkdirs between barriers run
-/// in parallel, at most one per item.
+/// Ordering: moves and deletes are barriers for the paths they touch. A barrier runs only when every earlier
+/// operation on those paths, above or below them, has finished, and later ones there wait for it. Everything else
+/// runs in parallel, at most one operation per item, so a failing operation never holds up unrelated ones.
 extension LocalStore {
-	/// Returns up to `limit` operations that are ready to run. Does not claim them.
-	public func nextBatch(limit: Int, now: Date = Date()) throws -> [SyncOperation] {
+	/// Operations past this many are not looked at until earlier ones finish. Local-only ones don't count: they stay.
+	static let maxScannedOperations = 5_000
+
+	/// Returns up to `limit` operations that are ready to run and pass `isEligible`. Does not claim them.
+	/// Ones that don't pass still hold back the later operations that depend on them.
+	public func nextBatch(
+		limit: Int, now: Date = Date(), isEligible: (SyncOperation) -> Bool = { _ in true }
+	) throws -> [SyncOperation] {
 		guard limit > 0 else { return [] }
 		let now = now.timeIntervalSince1970
 		return try withReader { db in
 			var batch: [SyncOperation] = []
 			var busyItems = Set<Int64>()
+			var all = PathClaims(), barriers = PathClaims()
+			var scanned = 0
 			try db.each("SELECT \(Connection.operationColumns), retry_after FROM ops ORDER BY id") { row in
 				let op = Connection.operation(from: row)
 				// Uploads and mkdirs of local-only items wait here until the item moves out, if ever.
 				if !op.kind.isBarrier, isLocalOnlyKey(op.key) { return true }
-				let isReady = !op.isInFlight && row.double(7) <= now
-				if op.kind.isBarrier {
-					if isReady && busyItems.isEmpty { batch.append(op) }
-					return false
-				}
-				if isReady && !busyItems.contains(op.itemId) { batch.append(op) }
+				let paths = [op.key, op.fromKey].compactMap(\.self)
+				let isBlocked = busyItems.contains(op.itemId) || paths.contains(where: (op.kind.isBarrier ? all : barriers).overlaps)
+				if !isBlocked, !op.isInFlight, row.double(7) <= now, isEligible(op) { batch.append(op) }
 				busyItems.insert(op.itemId)
-				return batch.count < limit
+				for path in paths {
+					all.insert(path)
+					if op.kind.isBarrier { barriers.insert(path) }
+				}
+				scanned += 1
+				return batch.count < limit && scanned < Self.maxScannedOperations
 			}
 			return batch
 		}
@@ -58,7 +68,7 @@ extension LocalStore {
 				if op.kind == .upload {
 					let info = try db.cacheInfo(op.itemId)
 					guard info.isFullyResident else { return nil }
-					contentURL = try snapshotContent(op.itemId, size: info.size, opId: id)
+					contentURL = try snapshotContent(info, opId: id)
 					baseEtag = info.remoteEtag
 				}
 				try db.run("UPDATE ops SET state = 1 WHERE id = ?", id)
@@ -70,7 +80,7 @@ extension LocalStore {
 		}
 	}
 
-	/// Records that the operation reached S3. `etag` is the new object's ETag for uploads.
+	/// Records that the operation reached S3. `etag` is the new object's ETag for uploads, touches, and moves of one file.
 	public func complete(_ opId: Int64, etag: String? = nil) throws {
 		try withWriter { db in
 			guard let op = try db.operation(opId) else { return }
@@ -100,6 +110,7 @@ extension LocalStore {
 				if isSettled { try db.run("UPDATE items SET state = 0 WHERE id = ?", op.itemId) }
 			case .move:
 				try db.moveRemoteKeys(from: op.fromKey ?? "", to: op.key, now: now)
+				if let etag { try db.noteSameContent(op.itemId, etag: etag, now: now) }
 				try db.run("UPDATE items SET state = 0 WHERE id = ? AND state = 4", op.itemId)
 				try db.markListingStale(forKey: op.fromKey ?? "", now: now)
 				try db.markListingStale(forKey: op.key, now: now)
@@ -110,24 +121,18 @@ extension LocalStore {
 				}
 			case .touch:
 				// The copy made a new version of the same content: the cache stays current.
-				guard let etag else { return }
-				try db.run(
-					"""
-					UPDATE items SET cache_etag = CASE WHEN cache_etag = remote_etag THEN ?1 ELSE cache_etag END,
-						remote_etag = ?1, meta_etag = ?1, synced_at = ?2
-					WHERE id = ?3
-					""",
-					etag, now, op.itemId)
+				if let etag { try db.noteSameContent(op.itemId, etag: etag, now: now) }
 			}
 		}
 	}
 
 	/// Returns the operation to pending. It will not be offered again before `retryAfter`.
-	public func fail(_ opId: Int64, retryAfter: Date) throws {
+	/// `reason` is shown to the user when the operation keeps failing.
+	public func fail(_ opId: Int64, retryAfter: Date, reason: String? = nil) throws {
 		try withWriter { db in
 			try db.run(
-				"UPDATE ops SET state = 0, attempts = attempts + 1, retry_after = ? WHERE id = ?",
-				retryAfter.timeIntervalSince1970, opId)
+				"UPDATE ops SET state = 0, attempts = attempts + 1, retry_after = ?, error = ? WHERE id = ?",
+				retryAfter.timeIntervalSince1970, reason, opId)
 			try db.dropContentOpsOfTombstones()
 			db.unlinkAfterCommit(stagingFile(opId))
 		}
@@ -143,17 +148,43 @@ extension LocalStore {
 	private func stagingFile(_ opId: Int64) -> String { stagingPath + "/upload-" + String(opId) }
 
 	/// Clones the cache file (APFS copy-on-write, copy elsewhere) to the staging area.
-	private func snapshotContent(_ itemId: Int64, size: Int64, opId: Int64) throws -> URL {
-		let path = stagingFile(opId)
+	/// A file that was never written to has no cache file and gets one, because completing the upload marks its blocks
+	/// cached. When written content has no cache file, this throws instead of sending zeros.
+	private func snapshotContent(_ info: CacheInfo, opId: Int64) throws -> URL {
+		let path = stagingFile(opId), cached = cacheFile(info.id)
 		unlink(path)
-		if copyfile(cacheFile(itemId), path, nil, copyfile_flags_t(COPYFILE_CLONE)) != 0 {
+		if access(cached, F_OK) != 0 {
 			guard errno == ENOENT else { throw StoreError.io(errno: errno) }
-			let fd = open(path, O_WRONLY | O_CREAT, 0o600)
-			guard fd >= 0 else { throw StoreError.io(errno: errno) }
-			close(fd)
+			guard info.cachedBytes == 0 else { throw StoreError.contentMissing }
+			try writeCacheFile(info.id) { _ in }
 		}
-		guard Darwin.truncate(path, off_t(size)) == 0 else { throw StoreError.io(errno: errno) }
+		guard copyfile(cached, path, nil, copyfile_flags_t(COPYFILE_CLONE)) == 0,
+			Darwin.truncate(path, off_t(info.size)) == 0
+		else { throw StoreError.io(errno: errno) }
 		return URL(fileURLWithPath: path)
+	}
+}
+
+/// Paths of queued operations. Two paths overlap when they are equal or one is above the other.
+private struct PathClaims {
+	private var paths = Set<Substring>()
+	private var ancestors = Set<Substring>()
+
+	mutating func insert(_ key: String) {
+		let path = Self.path(key)
+		paths.insert(path)
+		ancestors.formUnion(Self.ancestors(of: path))
+	}
+
+	func overlaps(_ key: String) -> Bool {
+		let path = Self.path(key)
+		return paths.contains(path) || ancestors.contains(path) || Self.ancestors(of: path).contains(where: paths.contains)
+	}
+
+	private static func path(_ key: String) -> Substring { key.hasSuffix("/") ? key.dropLast() : Substring(key) }
+
+	private static func ancestors(of path: Substring) -> [Substring] {
+		path.indices.filter { path[$0] == "/" }.map { path[..<$0] }
 	}
 }
 
@@ -184,11 +215,9 @@ extension Connection {
 			if let last = try first("SELECT \(Self.operationColumns) FROM ops ORDER BY id DESC LIMIT 1", map: Self.operation(from:)),
 				last.kind == .move, !last.isInFlight, last.attempts == 0, last.itemId == itemId, last.key == fromKey
 			{
-				if last.fromKey == key {
-					try run("DELETE FROM ops WHERE id = ?", last.id)
-				} else {
-					try run("UPDATE ops SET key = ? WHERE id = ?", key, last.id)
-				}
+				// A new row, so a claim of the old one, chosen for its old paths, finds nothing.
+				try run("DELETE FROM ops WHERE id = ?", last.id)
+				if last.fromKey != key { try enqueue(.move, itemId: itemId, key: key, fromKey: last.fromKey) }
 				return
 			}
 		case .mkdir, .delete:
@@ -219,8 +248,8 @@ extension Connection {
 			}
 			try run(
 				"""
-				INSERT INTO ops (kind, item_id, key, from_key, attempts, retry_after)
-				SELECT kind, item_id, ?, from_key, attempts, retry_after FROM ops WHERE id = ?
+				INSERT INTO ops (kind, item_id, key, from_key, attempts, retry_after, error)
+				SELECT kind, item_id, ?, from_key, attempts, retry_after, error FROM ops WHERE id = ?
 				""",
 				key, op.id)
 			try run("DELETE FROM ops WHERE id = ?", op.id)
@@ -240,6 +269,17 @@ extension Connection {
 		} else {
 			try run("UPDATE items SET remote_key = ?, synced_at = ? WHERE remote_key = ?", to, now, from)
 		}
+	}
+
+	/// Records a new remote version with the same content, so what is cached stays current.
+	func noteSameContent(_ id: Int64, etag: String, now: Double) throws {
+		try run(
+			"""
+			UPDATE items SET cache_etag = CASE WHEN cache_etag = remote_etag THEN ?1 ELSE cache_etag END,
+				remote_etag = ?1, meta_etag = CASE WHEN meta_etag = remote_etag THEN ?1 ELSE meta_etag END, synced_at = ?2
+			WHERE id = ?3
+			""",
+			etag, now, id)
 	}
 
 	/// Listings of the directory holding `key` that started before `now` predate this change.

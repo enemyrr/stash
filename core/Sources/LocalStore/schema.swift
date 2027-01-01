@@ -94,6 +94,10 @@ enum Schema {
 		CREATE TABLE upload_batch (id INTEGER PRIMARY KEY CHECK (id = 1), files INTEGER NOT NULL, bytes INTEGER NOT NULL);
 		INSERT INTO upload_batch VALUES (1, 0, 0);
 		""",
+		"""
+		-- Why the last attempt failed, as shown to the user.
+		ALTER TABLE ops ADD COLUMN error TEXT;
+		""",
 	]
 
 	static func migrate(_ db: Connection) throws {

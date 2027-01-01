@@ -36,6 +36,8 @@ extension LocalStore {
 					if isCovered { after.blocks[block] = true }
 				}
 				guard after.missingRanges.isEmpty else { throw StoreError.blocksMissing(after.missingRanges) }
+				// A new file here would hold zeros where the lost content was.
+				if info.cachedBytes > 0, access(cacheFile(id), F_OK) != 0 { throw StoreError.contentMissing }
 
 				try reserveSpace(db, for: info, bytes: CacheInfo.cachedBytes(after.blocks, size: after.size), dirty: true)
 				try writeCacheFile(id) { fd in

@@ -18,6 +18,12 @@ public struct KeyMapper: Sendable {
 		return cipher.encryptPath(key)
 	}
 
+	/// The plain key of a file, or nil when a name in it doesn't decrypt.
+	func plainKey(_ remoteKey: String) -> String? {
+		guard let cipher else { return remoteKey }
+		return try? cipher.decryptPath(remoteKey)
+	}
+
 	/// Converts a delimited listing of the directory with plain key `prefix`.
 	/// Skips the directory's own marker and names that don't decrypt, such as objects written without rclone crypt.
 	public func entries(_ listing: ListResult, prefix: String, listedAt: Date) -> [RemoteEntry] {

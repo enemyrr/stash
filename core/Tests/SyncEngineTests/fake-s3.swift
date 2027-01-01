@@ -16,6 +16,10 @@ final class FakeS3: URLProtocol, @unchecked Sendable {
 		var version = 0
 		/// Copies from these source keys answer 404 NoSuchKey.
 		var failingCopySources: Set<String> = []
+		/// The next PUT of these keys is stored, but its reply is lost.
+		var lostReplies: Set<String> = []
+		/// PUTs to these keys answer 403.
+		var deniedKeys: Set<String> = []
 	}
 
 	static let buckets = Mutex<[String: Bucket]>([:])
@@ -44,9 +48,13 @@ final class FakeS3: URLProtocol, @unchecked Sendable {
 	override func stopLoading() {}
 
 	override func startLoading() {
-		let (status, headers, body) = Self.buckets.withLock { buckets in
-			handle(&buckets[host, default: Bucket()])
+		let key = String(request.url!.path(percentEncoded: false).dropFirst())
+		let (reply, isLost) = Self.buckets.withLock { buckets in
+			let reply = handle(&buckets[host, default: Bucket()])
+			return (reply, request.httpMethod == "PUT" && buckets[host]!.lostReplies.remove(key) != nil)
 		}
+		if isLost { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
+		let (status, headers, body) = reply
 		let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
 		client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
 		client?.urlProtocol(self, didLoad: body)
@@ -76,6 +84,7 @@ final class FakeS3: URLProtocol, @unchecked Sendable {
 			if name.hasPrefix("x-amz-meta-") { result[String(name.dropFirst(11))] = field.value }
 		}
 
+		if request.httpMethod == "PUT", bucket.deniedKeys.contains(key) { return error(403, "AccessDenied") }
 		switch request.httpMethod ?? "GET" {
 		case "GET" where param("list-type") == "2":
 			let prefix = param("prefix") ?? ""
@@ -109,6 +118,7 @@ final class FakeS3: URLProtocol, @unchecked Sendable {
 			bucket.objects[key] = copy
 			return (200, [:], Data("<CopyObjectResult><ETag>\"\(copy.etag)\"</ETag></CopyObjectResult>".utf8))
 		case "PUT":
+			if header("if-match") != nil, bucket.objects[key] == nil { return error(404, "NoSuchKey") }
 			if preconditionFails(bucket.objects[key]) { return error(412, "PreconditionFailed") }
 			let object = newVersion(requestBody(), metadata)
 			bucket.objects[key] = object
@@ -161,6 +171,14 @@ struct FakeBucket: Sendable {
 
 	var keys: [String] {
 		FakeS3.buckets.withLock { $0[host]?.objects.keys.sorted() ?? [] }
+	}
+
+	func loseReply(toPut key: String) {
+		FakeS3.buckets.withLock { _ = $0[host]!.lostReplies.insert(key) }
+	}
+
+	func denyPuts(to key: String) {
+		FakeS3.buckets.withLock { _ = $0[host]!.deniedKeys.insert(key) }
 	}
 
 	func failCopies(from key: String) {

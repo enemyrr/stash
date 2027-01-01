@@ -124,6 +124,8 @@ public enum StoreError: Error, Equatable, Sendable {
 	case blocksMissing([Range<Int64>])
 	/// The data that can't be evicted would exceed the cache budget (ENOSPC).
 	case noSpace
+	/// The cache file of content that should be on this Mac is gone.
+	case contentMissing
 	case sqlite(code: Int32, message: String)
 	case io(errno: Int32)
 }

@@ -566,7 +566,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 		case .invalidName, .invalidMove: return POSIXError(.EINVAL)
 		case .noSpace: return POSIXError(.ENOSPC)
 		case let .io(code): return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
-		case .blocksMissing, .sqlite: return POSIXError(.EIO)
+		case .blocksMissing, .contentMissing, .sqlite: return POSIXError(.EIO)
 		}
 	}
 }
