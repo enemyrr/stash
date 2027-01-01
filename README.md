@@ -53,6 +53,8 @@ Stash runs in the menu bar and opens at login. The icon shows a folder with a mi
 
 Next to each drive's name, the menu shows **Uploading 3 files** while files wait to upload, and **Up to date** when none do. A drive that is not mounted shows **Not mounted · 3 files waiting** until it uploads them. The count includes files only. Moves, deletes, and new folders are not counted.
 
+When a change keeps failing, the menu shows which file and why, such as **Can’t upload “report.pdf”. The server refused access.** Stash keeps trying at least once a minute. Other files keep syncing, except changes to the same file or folder.
+
 If a drive unmounts without an eject, Stash mounts it again after 2 seconds, 10 seconds, 1 minute, and then every 5 minutes. A drive that you eject in Stash, in Finder, or with `diskutil` stays ejected until you click **Mount** or Stash starts again.
 
 ## Keep files on this Mac
@@ -72,7 +74,7 @@ The app stores drive settings in its app group container and the keys in a share
 
 The Finder extension in `finder-sync/` sets the `se.ribban.stash.keep` extended attribute on the item, and the FSKit module stores it as a flag in `LocalStore`. The menu bar reads the number of waiting uploads from each drive's store, read-only.
 
-When a file changed both locally and in the bucket, the local version keeps its name. The bucket version is saved next to it as `name (conflict YYYY-MM-DD).ext`.
+When a file changed both locally and in the bucket, the local version keeps its name. The bucket version is saved next to it as `name (conflict YYYY-MM-DD).ext`. The same happens when an upload or a move finds a different file already at its destination.
 
 The Swift package in `core/` holds these four modules. The `app/` folder holds the host app, the FSKit module in `extension/`, the Finder extension in `finder-sync/`, and the shared code in `shared/`.
 

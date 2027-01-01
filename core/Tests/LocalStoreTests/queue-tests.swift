@@ -91,7 +91,7 @@ import Testing
 		#expect(try store.item(file.id) == nil)
 	}
 
-	@Test func barriersRunAloneAndInOrder() throws {
+	@Test func barriersWaitForEarlierWorkOnTheirPaths() throws {
 		let dir = makeDirectory()
 		defer { removeDirectory(dir) }
 		let store = try LocalStore(directory: dir)
@@ -100,11 +100,10 @@ import Testing
 		try syncAll(store)
 		try store.write(file.id, offset: 0, data: Data("new".utf8))
 		try store.rename(file.id, to: Item.rootId, name: "b")
-		let other = try store.createFile(in: Item.rootId, name: "other")
+		try store.createFile(in: Item.rootId, name: "other")
 
 		var batch = try store.nextBatch(limit: 10)
-		#expect(batch.map(\.kind) == [.upload])
-		#expect(batch.first?.key == "a")
+		#expect(batch.map(\.key) == ["a", "other"])
 
 		let claimed = try store.markInFlight(batch.map(\.id))
 		let upload = try #require(claimed.first)
@@ -116,11 +115,85 @@ import Testing
 
 		batch = try store.nextBatch(limit: 10)
 		#expect(batch.map(\.kind) == [.move])
+		// A new file under the old name waits for the move.
+		let next = try store.createFile(in: Item.rootId, name: "a")
+		#expect(try store.nextBatch(limit: 10).map(\.kind) == [.move])
 		try store.complete(try #require(batch.first).id)
 		#expect(try store.item(file.id)?.remoteKey == "b")
+		#expect(try store.nextBatch(limit: 10).map(\.itemId) == [next.id])
+	}
 
-		batch = try store.nextBatch(limit: 10)
-		#expect(batch.map(\.itemId) == [other.id])
+	@Test func folderBarriersCoverEverythingBelowThem() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		let folder = try store.createDirectory(in: Item.rootId, name: "d")
+		let file = try store.createFile(in: folder.id, name: "f")
+		let sibling = try store.createFile(in: Item.rootId, name: "d.txt")
+		try syncAll(store)
+		try store.write(file.id, offset: 0, data: Data("new".utf8))
+		try store.rename(folder.id, to: Item.rootId, name: "e")
+		try store.createFile(in: folder.id, name: "g")
+		try store.delete(sibling.id)
+		#expect(try store.nextBatch(limit: 10).map(\.key) == ["d/f", "d.txt"])
+		// An operation that isn't eligible still holds back the ones behind it.
+		#expect(try store.nextBatch(limit: 10) { $0.kind != .upload }.map(\.key) == ["d.txt"])
+	}
+
+	@Test func retargetedMoveIsNotClaimedForItsOldPaths() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		let a = try store.createFile(in: Item.rootId, name: "a")
+		let b = try store.createFile(in: Item.rootId, name: "b")
+		try syncAll(store)
+		try store.delete(b.id)
+		try store.rename(a.id, to: Item.rootId, name: "c")
+		let ready = try store.nextBatch(limit: 10)
+		#expect(ready.map(\.kind) == [.delete, .move])
+		// The new destination is the path of the queued delete, so the move has to wait for it.
+		try store.rename(a.id, to: Item.rootId, name: "b")
+		#expect(try store.markInFlight([ready[1].id]).isEmpty)
+		#expect(try store.nextBatch(limit: 10).map(\.kind) == [.delete])
+	}
+
+	@Test func localOnlyFilesDontCountTowardTheScanLimit() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		for index in 0...LocalStore.maxScannedOperations { try store.createFile(in: Item.rootId, name: "._\(index)") }
+		try store.createFile(in: Item.rootId, name: "a")
+		#expect(try store.nextBatch(limit: 1).map(\.key) == ["a"])
+	}
+
+	@Test func uploadOfLostContentFailsInsteadOfSendingZeros() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		let file = try store.createFile(in: Item.rootId, name: "f")
+		try store.write(file.id, offset: 0, data: Data("data".utf8))
+		try FileManager.default.removeItem(atPath: store.cacheFile(file.id))
+		let op = try #require(try store.nextBatch(limit: 1).first)
+		#expect(throws: StoreError.contentMissing) { try store.markInFlight([op.id]) }
+		#expect(throws: StoreError.contentMissing) { try store.write(file.id, offset: 1, data: Data("x".utf8)) }
+	}
+
+	@Test func sparseFileUploadsAsZerosTwice() throws {
+		let dir = makeDirectory()
+		defer { removeDirectory(dir) }
+		let store = try LocalStore(directory: dir)
+
+		let file = try store.createFile(in: Item.rootId, name: "f")
+		for size in [3, 5] {
+			try store.truncate(file.id, to: Int64(size))
+			let op = try #require(try store.markInFlight(store.nextBatch(limit: 1).map(\.id)).first)
+			#expect(try Data(contentsOf: #require(op.contentURL)) == Data(count: size))
+			try store.complete(op.id, etag: "v\(size)")
+		}
 	}
 
 	@Test func failedOperationWaitsForRetryTime() throws {

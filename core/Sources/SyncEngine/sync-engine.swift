@@ -394,21 +394,26 @@ public final class SyncEngine: Sendable {
 	private func startReadyOperations() {
 		let free = Self.maxOperations - state.withLock { $0.workers.count }
 		guard free > 0 else { return }
-		let claimed: [SyncOperation]
-		// While uploads are paused only moves and deletes start. They are barriers, so the ones behind a paused
-		// upload wait too. The run loop reads the flag at least every 2 s, which picks up a resume.
+		// While uploads are paused only moves and deletes start, except those that wait for a paused upload.
+		// The run loop reads the flag at least every 2 s, which picks up a resume.
 		let isPaused = store.isUploadPaused
+		var claimed: [SyncOperation] = []
 		do {
-			let ready = try store.nextBatch(limit: 32).filter {
+			let ready = try store.nextBatch(limit: free) {
 				isPaused ? $0.kind == .move || $0.kind == .delete : $0.kind != .upload || !shouldDeferUpload($0.itemId)
 			}
-			guard !ready.isEmpty else { return }
-			claimed = try store.markInFlight(ready.prefix(free).map(\.id))
+			for op in ready {
+				do {
+					claimed += try store.markInFlight([op.id])
+				} catch {
+					Self.log.error("Claim failed: \(String(describing: error), privacy: .public)")
+					try? fail(op, error)
+				}
+			}
 		} catch {
-			Self.log.error("Claim failed: \(String(describing: error), privacy: .public)")
-			return
+			Self.log.error("Reading the queue failed: \(String(describing: error), privacy: .public)")
 		}
-		state.withLock { state in
+		state.withLock { [claimed] state in
 			for op in claimed {
 				state.workers[op.id] = Task.detached { [self] in
 					await run(op)
@@ -428,36 +433,52 @@ public final class SyncEngine: Sendable {
 			noteSuccess()
 		} catch {
 			noteFailure(error, "Operation")
-			let delay = min(pow(2, Double(op.attempts)), Self.maxRetryDelay)
-			try? store.fail(op.id, retryAfter: Date().addingTimeInterval(delay))
-			// The key is taken remotely: a fresh listing turns the remote version into a conflict copy.
-			if (error as? S3Error) == .preconditionFailed, let parent = try? store.item(op.itemId)?.parentId {
-				startListing(parent)
+			// Without this the operation would stay in flight until the next mount.
+			while true {
+				do {
+					return try fail(op, error)
+				} catch {
+					Self.log.error("Recording a failure failed: \(String(describing: error), privacy: .public)")
+					guard (try? await Task.sleep(for: .seconds(5))) != nil else { return }
+				}
 			}
 		}
 	}
 
-	/// Returns the new ETag for uploads and touches.
+	/// Queues the operation again after a delay that doubles with each attempt.
+	private func fail(_ op: SyncOperation, _ error: any Error) throws {
+		let delay = min(pow(2, Double(op.attempts)), Self.maxRetryDelay)
+		try store.fail(op.id, retryAfter: Date().addingTimeInterval(delay), reason: Self.reason(error))
+	}
+
+	/// Why an operation failed, for the user. Nil when it was only interrupted.
+	static func reason(_ error: any Error) -> String? {
+		switch error {
+		case is CancellationError: nil
+		case S3Error.network: "The server can’t be reached."
+		case S3Error.accessDenied: "The server refused access."
+		case let S3Error.http(status, code, _): "The server answered with \(code ?? "error \(status)")."
+		case StoreError.contentMissing: "Its content is missing on this Mac."
+		case StoreError.noSpace, StoreError.io(errno: ENOSPC): "This Mac is out of space."
+		default: "Something went wrong (\(error))."
+		}
+	}
+
+	/// Returns the new ETag for uploads, touches, and moves of one file.
 	private func perform(_ op: SyncOperation) async throws -> String? {
 		let key = keys.remoteKey(op.key)
 		switch op.kind {
 		case .upload:
 			guard let content = op.contentURL, let item = try store.item(op.itemId) else { throw Failure.missingContent }
-			// A first upload of a new file checks that the key is free. A retry may follow an attempt that landed
-			// without a reply, so it overwrites. An edit replaces only the version it was made from; otherwise the
-			// listing that follows the failure keeps the remote version as a conflict copy.
-			let condition: Precondition? =
-				if item.remoteKey == nil { op.attempts == 0 ? .ifNoneMatch("*") : nil }
-				else if item.remoteKey == op.key, let base = op.baseEtag, !base.isEmpty { .ifMatch(base) }
-				else { nil }
-			return try await upload(content, to: key, condition: condition, mtime: item.mtime)
+			// A new file only takes a free key, and an edit only replaces the version it was made from.
+			let base = item.remoteKey == op.key ? op.baseEtag : nil
+			return try await upload(content, to: op.key, replacing: base, mtime: item.mtime, isRetry: op.attempts > 0)
 		case .mkdir:
 			// S3 has no directories. A zero-byte `dir/` marker keeps empty ones; rclone lists it as a directory.
 			try await client.put(key, data: Data())
 			return nil
 		case .move:
-			try await move(from: keys.remoteKey(op.fromKey ?? ""), to: key)
-			return nil
+			return try await move(from: op.fromKey ?? "", to: op.key, known: store.item(op.itemId)?.remoteEtag, isRetry: op.attempts > 0)
 		case .delete:
 			try await delete(key, itemId: op.itemId)
 			return nil
@@ -473,8 +494,10 @@ public final class SyncEngine: Sendable {
 		}
 	}
 
-	/// Sends the file with its mtime in rclone's metadata.
-	private func upload(_ content: URL, to key: String, condition: Precondition?, mtime: Date) async throws -> String {
+	/// Sends the file with its mtime in rclone's metadata. `base` is the remote version it was made from, if any.
+	private func upload(
+		_ content: URL, to plainKey: String, replacing base: String?, mtime: Date, isRetry: Bool
+	) async throws -> String {
 		var file = content
 		let encrypted = store.makeStagingURL()
 		defer { try? FileManager.default.removeItem(at: encrypted) }
@@ -482,50 +505,97 @@ public final class SyncEngine: Sendable {
 			try cipher.encryptFile(at: content, to: encrypted)
 			file = encrypted
 		}
-		let metadata = ["mtime": Self.rcloneMtime(mtime)]
-		// Hetzner ignores conditions on CompleteMultipartUpload, so big files check with HEAD first.
+		let key = keys.remoteKey(plainKey), mtime = Self.rcloneMtime(mtime)
 		let size = try Int64(file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
-		if let condition, size >= client.config.multipart.threshold {
-			let current: String?
+		// Hetzner ignores conditions on CompleteMultipartUpload, so big files check the key first.
+		if size < client.config.multipart.threshold {
 			do {
-				current = try await client.head(key).etag
-			} catch S3Error.notFound {
-				current = nil
-			}
-			let holds = switch condition {
-			case .ifNoneMatch: current == nil
-			case let .ifMatch(etag): current == etag
-			}
-			guard holds else { throw S3Error.preconditionFailed }
+				return try await client.put(
+					key, fileURL: file, metadata: ["mtime": mtime], condition: base.map(Precondition.ifMatch) ?? .ifNoneMatch("*"))
+			} catch let error as S3Error where error == .preconditionFailed || error == .notFound {}
 		}
-		return try await client.put(key, fileURL: file, metadata: metadata, condition: condition)
+		let condition = try await clearKey(plainKey, size: size, mtime: mtime, base: base, isRetry: isRetry)
+		return try await client.put(key, fileURL: file, metadata: ["mtime": mtime], condition: condition)
+	}
+
+	/// Makes sure that writing a file to the key loses nothing, and returns the condition to write it with.
+	/// It may replace `base`. A retry may also replace the same file, because an earlier attempt can have landed without
+	/// a reply. Like rclone, that compares size and mtime. Any other version there is first copied to a conflict name.
+	private func clearKey(_ plainKey: String, size: Int64, mtime: String?, base: String?, isRetry: Bool) async throws -> Precondition {
+		let key = keys.remoteKey(plainKey)
+		guard let current = try await head(key) else { return .ifNoneMatch("*") }
+		if current.etag != base, !(isRetry && Self.isSameFile(current, size: size, mtime: mtime)) {
+			let slash = plainKey.lastIndex(of: "/").map(plainKey.index(after:)) ?? plainKey.startIndex
+			let now = Date()
+			for attempt in 1... {
+				let name = conflictName(for: String(plainKey[slash...]), date: now, attempt: attempt)
+				let conflictKey = keys.remoteKey(plainKey[..<slash] + name)
+				if let taken = try await head(conflictKey) {
+					// Copied by an earlier attempt.
+					if taken.etag == current.etag
+						|| isRetry && Self.isSameFile(taken, size: current.size, mtime: current.metadata["mtime"]) { break }
+					continue
+				}
+				try await client.copy(from: key, to: conflictKey, sourceIfMatch: current.etag, condition: .ifNoneMatch("*"))
+				break
+			}
+		}
+		return .ifMatch(current.etag)
+	}
+
+	private static func isSameFile(_ info: ObjectInfo, size: Int64, mtime: String?) -> Bool {
+		info.size == size && (size == 0 || mtime != nil && info.metadata["mtime"] == mtime)
+	}
+
+	private func head(_ key: String) async throws -> ObjectInfo? {
+		do { return try await client.head(key) } catch S3Error.notFound { return nil }
 	}
 
 	/// Server-side copy and delete, per object for a prefix. A missing source counts as moved.
 	/// Encrypted names are encrypted per segment, so keys below a moved prefix keep their suffix.
 	/// Only sources that were copied are deleted; the move fails if any wasn't, and the retry moves what is left.
-	private func move(from: String, to: String) async throws {
+	/// Returns the new ETag when one file was moved and it was still the version `known` here.
+	private func move(from: String, to: String, known: String?, isRetry: Bool) async throws -> String? {
+		let source = keys.remoteKey(from), destination = keys.remoteKey(to)
 		guard from.hasSuffix("/") else {
-			if try await copy(from, to) { try await client.delete(from) }
-			return
+			guard let copy = try await copyFile(source, to: to, isRetry: isRetry) else { return nil }
+			try await client.delete(source)
+			return copy.sourceEtag == known ? copy.etag : nil
 		}
-		let objects = try await client.listAll(prefix: from).objects
-		var copied: [String] = []
+		let objects = try await client.listAll(prefix: source).objects
+		let taken = Dictionary(try await client.listAll(prefix: destination).objects.map { ($0.key, $0.etag) }) { $1 }
+		var moved: [String] = []
 		for object in objects {
-			let destination = to + String(decoding: object.key.utf8.dropFirst(from.utf8.count), as: UTF8.self)
-			if try await copy(object.key, destination, ifMatch: object.etag) { copied.append(object.key) }
+			let target = destination + String(decoding: object.key.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+			let isCopied: Bool
+			if let etag = taken[target] {
+				// Folder markers are all alike. A name that doesn't decrypt can't get a conflict name, so it stays.
+				if target.hasSuffix("/") || etag == object.etag { isCopied = true }
+				else if let plainKey = keys.plainKey(target) { isCopied = try await copyFile(object.key, to: plainKey, isRetry: isRetry) != nil }
+				else { isCopied = false }
+			} else {
+				isCopied = try await copy(object.key, target, ifMatch: object.etag, condition: .ifNoneMatch("*")) != nil
+			}
+			if isCopied { moved.append(object.key) }
 		}
-		try await deleteKeys(copied)
-		guard copied.count == objects.count else { throw Failure.moveIncomplete(count: objects.count - copied.count) }
+		try await deleteKeys(moved)
+		guard moved.count == objects.count else { throw Failure.moveIncomplete(count: objects.count - moved.count) }
+		return nil
 	}
 
-	/// Returns false when the source does not exist.
-	private func copy(_ source: String, _ destination: String, ifMatch etag: String? = nil) async throws -> Bool {
+	/// Copies one file without losing another version at the destination. Returns nil when the source does not exist.
+	private func copyFile(_ source: String, to plainKey: String, isRetry: Bool) async throws -> (etag: String, sourceEtag: String)? {
+		guard let info = try await head(source) else { return nil }
+		let condition = try await clearKey(plainKey, size: info.size, mtime: info.metadata["mtime"], base: info.etag, isRetry: isRetry)
+		return try await copy(source, keys.remoteKey(plainKey), ifMatch: info.etag, condition: condition).map { ($0, info.etag) }
+	}
+
+	/// Returns the new ETag, or nil when the source does not exist.
+	private func copy(_ source: String, _ destination: String, ifMatch etag: String, condition: Precondition) async throws -> String? {
 		do {
-			try await client.copy(from: source, to: destination, sourceIfMatch: etag)
-			return true
+			return try await client.copy(from: source, to: destination, sourceIfMatch: etag, condition: condition)
 		} catch S3Error.notFound {
-			return false
+			return nil
 		}
 	}
 

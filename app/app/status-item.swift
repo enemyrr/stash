@@ -7,8 +7,8 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	private let store: DriveStore
 	private let openSettings: () -> Void
 	private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-	/// Each drive's status line, progress bar, and pause item in the open menu.
-	private var rows: [(drive: DriveConfig, title: NSMenuItem, progress: ProgressItem, pause: ActionItem)] = []
+	/// Each drive's status line, error line, progress bar, and pause item in the open menu.
+	private var rows: [(drive: DriveConfig, title: NSMenuItem, issue: NSMenuItem, progress: ProgressItem, pause: ActionItem)] = []
 	/// Each drive's uploaded bytes over the last `speedWindow`, kept between menu openings.
 	private var samples: [UUID: [(date: Date, bytes: Int64)]] = [:]
 	private static let speedWindow: TimeInterval = 20
@@ -68,13 +68,14 @@ final class StatusItem: NSObject, NSMenuDelegate {
 		rows = []
 		for drive in store.drives {
 			let title = menu.addItem(withTitle: drive.name, action: nil, keyEquivalent: "")
+			let issue = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
 			let progress = ProgressItem()
 			menu.addItem(progress)
 			let pause = ActionItem("Pause Uploads") {
 				try? LocalStore.setUploadPaused(!LocalStore.isUploadPaused(in: drive.storeURL), in: drive.storeURL)
 			}
 			menu.addItem(pause)
-			rows.append((drive, title, progress, pause))
+			rows.append((drive, title, issue, progress, pause))
 			if let mountPoint = store.mountPoints[drive.id] {
 				menu.addItem(ActionItem("Eject") { Task { await self.store.eject(drive) } })
 				menu.addItem(ActionItem("Open in Finder") { NSWorkspace.shared.open(mountPoint) })
@@ -119,7 +120,14 @@ final class StatusItem: NSObject, NSMenuDelegate {
 			row.pause.title = isPaused ? "Resume Uploads" : "Pause Uploads"
 			let progress = try? LocalStore.uploadProgress(in: row.drive.storeURL)
 			let speed = progress.flatMap { uploadSpeed(row.drive.id, uploaded: $0.uploadedBytes, at: now) }
-			row.title.title = "\(row.drive.name) — \(Self.status(progress, isMounted: isMounted, isPaused: isPaused, speed: speed))"
+			let issue = try? LocalStore.syncIssue(in: row.drive.storeURL)
+			row.issue.isHidden = issue == nil
+			// Disabled items dim the standard text colors, so this uses another one.
+			row.issue.attributedTitle = issue.map {
+				NSAttributedString(string: Self.message($0), attributes: [.foregroundColor: NSColor.systemOrange, .font: NSFont.menuFont(ofSize: 0)])
+			}
+			let status = Self.status(progress, isMounted: isMounted, isPaused: isPaused, hasIssue: issue != nil, speed: speed)
+			row.title.title = "\(row.drive.name) — \(status)"
 			guard let progress, progress.pendingFiles > 0 else {
 				row.progress.isHidden = true
 				continue
@@ -142,13 +150,13 @@ final class StatusItem: NSObject, NSMenuDelegate {
 	}
 
 	/// Without progress, it shows only whether the drive is mounted. Parts that aren't known yet are left out.
-	private static func status(_ progress: UploadProgress?, isMounted: Bool, isPaused: Bool, speed: Double?) -> String {
+	private static func status(_ progress: UploadProgress?, isMounted: Bool, isPaused: Bool, hasIssue: Bool, speed: Double?) -> String {
 		guard let progress else { return isMounted ? "Mounted" : "Not mounted" }
 		let count = progress.pendingFiles
 		let files = count == 1 ? "1 file" : "\(count.formatted()) files"
 		if !isMounted { return count > 0 ? "Not mounted · \(files) waiting" : "Not mounted" }
 		if isPaused { return count > 0 ? "Paused · \(files) waiting" : "Paused" }
-		guard count > 0 else { return "Up to date" }
+		guard count > 0 else { return hasIssue ? "Not up to date" : "Up to date" }
 		var parts = ["Uploading \(files)"]
 		if progress.totalBytes > 0 { parts.append("\(size(progress.uploadedBytes)) of \(size(progress.totalBytes))") }
 		if let speed {
@@ -156,6 +164,18 @@ final class StatusItem: NSObject, NSMenuDelegate {
 			parts.append(remaining(Double(progress.pendingBytes) / speed))
 		}
 		return parts.joined(separator: " · ")
+	}
+
+	/// Such as: Can’t upload “report.pdf”. The server refused access.
+	private static func message(_ issue: SyncIssue) -> String {
+		let verb = switch issue.kind {
+		case .upload, .mkdir: "upload"
+		case .move: "move"
+		case .delete: "delete"
+		case .touch: "update"
+		}
+		let name = issue.name.count > 40 ? "\(issue.name.prefix(20))…\(issue.name.suffix(19))" : issue.name
+		return "Can’t \(verb) “\(name)”. \(issue.reason)"
 	}
 
 	private static func size(_ bytes: Int64) -> String {
