@@ -33,7 +33,7 @@ Encryption is optional and compatible with rclone crypt, so plain rclone can sti
 
 For a Developer ID build, archive the `StashFS` scheme and export it with `app/scripts/export-options.plist`.
 
-To redraw the app icon and the volume icon, run `swift scripts/make-icons.swift` from `app/`.
+To redraw the app icon, run `swift scripts/make-icons.swift` from `app/`.
 
 ## Add a drive
 

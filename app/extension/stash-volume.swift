@@ -29,14 +29,9 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	private let nodes: NodeTable
 	private let root: StashNode
 	private let usage = OSAllocatedUnfairLock(initialState: UsageCache())
-	/// Read-only files served at the root: an empty .metadata_never_index so Spotlight leaves the volume alone,
-	/// and the volume icon.
+	/// Read-only files served at the root: an empty .metadata_never_index so Spotlight leaves the volume alone.
 	private let virtualFiles: [String: StashNode] = [
 		".metadata_never_index": StashNode(id: Int64.max - 1, isDirectory: false, virtualContent: Data()),
-		".VolumeIcon.icns": StashNode(
-			id: Int64.max - 2, isDirectory: false,
-			virtualContent: Bundle.main.url(forResource: "VolumeIcon", withExtension: "icns").flatMap { try? Data(contentsOf: $0) }
-				?? Data()),
 	]
 
 	init(config: DriveConfig, store: LocalStore, client: S3Client, keys: KeyMapper) {
@@ -405,13 +400,6 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 
 	// MARK: Extended attributes
 
-	/// The root's Finder info sets only the custom-icon flag, so Finder shows .VolumeIcon.icns.
-	static let rootFinderInfo: Data = {
-		var info = Data(count: 32)
-		info[8] = 0x04  // kHasCustomIcon in the big-endian Finder flags at offset 8
-		return info
-	}()
-
 	/// Other attributes are accepted and dropped: without xattr support the kernel would write AppleDouble `._` files.
 	func getXattr(named name: FSFileName, of item: FSItem, replyHandler: @escaping (Data?, (any Error)?) -> Void) {
 		if name.string == KeepAttribute.name, let node = item as? StashNode, node.virtualContent == nil {
@@ -426,8 +414,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 				return replyHandler(nil, Self.posixError(error))
 			}
 		}
-		guard item === root, name.string == XATTR_FINDERINFO_NAME else { return replyHandler(nil, POSIXError(.ENOATTR)) }
-		replyHandler(Self.rootFinderInfo, nil)
+		replyHandler(nil, POSIXError(.ENOATTR))
 	}
 
 	func setXattr(named name: FSFileName, to value: Data?, on item: FSItem, policy: FSVolume.SetXattrPolicy, replyHandler: @escaping ((any Error)?) -> Void) {
@@ -449,7 +436,7 @@ final class StashVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperat
 	}
 
 	func listXattrs(of item: FSItem, replyHandler: @escaping ([FSFileName]?, (any Error)?) -> Void) {
-		replyHandler(item === root ? [FSFileName(string: XATTR_FINDERINFO_NAME)] : [], nil)
+		replyHandler([], nil)
 	}
 
 	// MARK: Helpers

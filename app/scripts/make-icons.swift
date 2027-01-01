@@ -1,10 +1,10 @@
-// Draws the app icon and the volume icon with Core Graphics.
+// Draws the app icon and the drive icon with Core Graphics.
 // Run from app/: swift scripts/make-icons.swift
 import AppKit
 import CoreGraphics
 
 let appIconSet = "app/Assets.xcassets/AppIcon.appiconset"
-let volumeIcon = "extension/VolumeIcon.icns"
+let driveIcon = "extension/DriveIcon.icns"
 
 func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
 	CGColor(
@@ -84,50 +84,6 @@ func drawFolderGlyph(_ context: CGContext, _ folder: Folder) {
 	context.endTransparencyLayer()
 }
 
-/// The volume icon's folder: a near-black object in the app icon's palette, with the front panel lighter than the back.
-func drawFolderObject(_ context: CGContext, _ folder: Folder) {
-	let rect = folder.rect
-	context.saveGState()
-	context.setShadow(offset: CGSize(width: 0, height: -rect.height * 0.04), blur: rect.height * 0.1, color: color(0x000000, 0.35))
-	context.beginTransparencyLayer(auxiliaryInfo: nil)
-	context.setFillColor(color(0x1C1C1E))
-	context.addPath(folder.back)
-	context.fillPath()
-	context.addPath(folder.frontPath)
-	context.fillPath()
-	context.endTransparencyLayer()
-	context.restoreGState()
-
-	for (path, colors) in [(folder.back, [0x2A2A2C, 0x1C1C1E]), (folder.frontPath, [0x48484A, 0x2C2C2E])] {
-		let bounds = path.boundingBox
-		context.saveGState()
-		context.addPath(path)
-		context.clip()
-		linear(context, colors.map { color(UInt32($0)) }, from: CGPoint(x: 0, y: bounds.maxY), to: CGPoint(x: 0, y: bounds.minY))
-		if folder.pixels >= 64 {
-			strokeTopHighlight(context, path, bounds, width: folder.unit * 4, alpha: 0.3)
-		}
-		// An inner rim keeps the edge visible on dark backgrounds.
-		context.addPath(path)
-		context.setStrokeColor(color(0xFFFFFF, folder.pixels >= 64 ? 0.12 : 0.08))
-		context.setLineWidth(max(folder.unit, 2) * 2)
-		context.strokePath()
-		context.restoreGState()
-	}
-}
-
-/// Strokes the inside edge of `path`, fading from `alpha` at the top to nothing a third of the way down.
-/// Call it inside a clip to `path`, so only the inner half of the line shows.
-func strokeTopHighlight(_ context: CGContext, _ path: CGPath, _ rect: CGRect, width: CGFloat, alpha: CGFloat) {
-	context.saveGState()
-	context.addPath(path)
-	context.setLineWidth(width)
-	context.replacePathWithStrokedPath()
-	context.clip()
-	linear(context, [color(0xFFFFFF, alpha), color(0xFFFFFF, 0)], from: CGPoint(x: 0, y: rect.maxY), to: CGPoint(x: 0, y: rect.maxY - rect.height / 3))
-	context.restoreGState()
-}
-
 func render(_ size: Int, _ draw: (CGContext, CGFloat) -> Void) -> Data {
 	let context = CGContext(
 		data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
@@ -164,8 +120,16 @@ func appIcon(_ context: CGContext, _ pixels: CGFloat) {
 	drawFolderGlyph(context, Folder(rect: glyph, pixels: pixels))
 }
 
-func volumeIconImage(_ context: CGContext, _ pixels: CGFloat) {
-	drawFolderObject(context, Folder(rect: CGRect(x: 102, y: 222, width: 820, height: 620), pixels: pixels))
+/// The FSKit module's icon, which Finder shows for the volume in its sidebar: the sidebar's own drive glyph, in its gray.
+func driveGlyph(_ context: CGContext, _ pixels: CGFloat) {
+	let gray = NSColor(srgbRed: 0x8C / 255, green: 0x8B / 255, blue: 0x8F / 255, alpha: 1)
+	let config = NSImage.SymbolConfiguration(pointSize: 600, weight: .regular).applying(.init(paletteColors: [gray]))
+	let symbol = NSImage(systemSymbolName: "externaldrive", accessibilityDescription: nil)!.withSymbolConfiguration(config)!
+	let width: CGFloat = 960, height = width * symbol.size.height / symbol.size.width
+	NSGraphicsContext.saveGraphicsState()
+	NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+	symbol.draw(in: CGRect(x: (1024 - width) / 2, y: (1024 - height) / 2, width: width, height: height))
+	NSGraphicsContext.restoreGraphicsState()
 }
 
 let files = FileManager.default
@@ -183,16 +147,16 @@ try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted, .
 	.write(to: URL(fileURLWithPath: "\(appIconSet)/Contents.json"))
 try #"{"info":{"author":"xcode","version":1}}"#.write(toFile: "app/Assets.xcassets/Contents.json", atomically: true, encoding: .utf8)
 
-let iconset = NSTemporaryDirectory() + "VolumeIcon.iconset"
+let iconset = NSTemporaryDirectory() + "DriveIcon.iconset"
 try? files.removeItem(atPath: iconset)
 try files.createDirectory(atPath: iconset, withIntermediateDirectories: true)
 for points in [16, 32, 128, 256, 512] {
-	try render(points, volumeIconImage).write(to: URL(fileURLWithPath: "\(iconset)/icon_\(points)x\(points).png"))
-	try render(points * 2, volumeIconImage).write(to: URL(fileURLWithPath: "\(iconset)/icon_\(points)x\(points)@2x.png"))
+	try render(points, driveGlyph).write(to: URL(fileURLWithPath: "\(iconset)/icon_\(points)x\(points).png"))
+	try render(points * 2, driveGlyph).write(to: URL(fileURLWithPath: "\(iconset)/icon_\(points)x\(points)@2x.png"))
 }
 let iconutil = Process()
 iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-iconutil.arguments = ["-c", "icns", iconset, "-o", volumeIcon]
+iconutil.arguments = ["-c", "icns", iconset, "-o", driveIcon]
 try iconutil.run()
 iconutil.waitUntilExit()
-print(iconutil.terminationStatus == 0 ? "Wrote \(appIconSet) and \(volumeIcon)" : "iconutil failed")
+print(iconutil.terminationStatus == 0 ? "Wrote \(appIconSet) and \(driveIcon)" : "iconutil failed")
